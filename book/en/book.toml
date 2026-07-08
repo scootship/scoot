@@ -12,6 +12,6 @@ create-missing = false
 [output.html]
 default-theme = "light"
 preferred-dark-theme = "ayu"
-git-repository-url = "https://github.com/jamiesun/scoot"
+git-repository-url = "https://github.com/scootship/scoot"
 additional-css = ["theme/language-switch.css"]
 additional-js = ["theme/language-switch.js"]

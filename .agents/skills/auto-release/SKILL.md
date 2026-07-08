@@ -5,7 +5,7 @@ description: Cut a new scoot release end-to-end. Use when asked to "release", "å
 
 # Auto Release
 
-Cut a new release for **jamiesun/scoot** without hardcoded-version drift. The
+Cut a new release for **scootship/scoot** without hardcoded-version drift. The
 version is computed from what changed since the last release, written to the one
 source of truth (`build.zig.zon`), landed via a normal PR, then frozen as a git
 tag that the `Release` workflow turns into binaries.

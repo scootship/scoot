@@ -3,7 +3,7 @@
 A **skill** is a local directory of task-specific instructions that extends what
 the agent knows how to do — **without** adding a privileged execution path. The
 canonical reference (front-matter fields, packaging, validation rules) is
-[`docs/SKILLS.md`](https://github.com/jamiesun/scoot/blob/main/docs/SKILLS.md); this page is the practical overview.
+[`docs/SKILLS.md`](https://github.com/scootship/scoot/blob/main/docs/SKILLS.md); this page is the practical overview.
 
 ## What A Skill Looks Like
 
@@ -100,5 +100,5 @@ exports a tar with a `.scoot-skill.json` review manifest (metadata, file entries
 sizes, and a policy note that skill scripts do not bypass the policy gate while
 reading instructions is a native confined read).
 
-Starter templates: [`docs/examples/skills/minimal`](https://github.com/jamiesun/scoot/blob/main/docs/examples/skills/minimal/SKILL.md)
-and [`docs/examples/skills/metadata`](https://github.com/jamiesun/scoot/blob/main/docs/examples/skills/metadata/SKILL.md).
+Starter templates: [`docs/examples/skills/minimal`](https://github.com/scootship/scoot/blob/main/docs/examples/skills/minimal/SKILL.md)
+and [`docs/examples/skills/metadata`](https://github.com/scootship/scoot/blob/main/docs/examples/skills/metadata/SKILL.md).

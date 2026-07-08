@@ -31,7 +31,7 @@ English version: [CHANGELOG.md](../CHANGELOG.md)。
 
 - `apt` release job 现在除了已有的 `scoot-edge` 包，还会为核心 `scoot` 二进制
   和可选的 `scoot-wasm` host 打 `.deb` 包，一并推送到共享仓库
-  [`jamiesun/apt-tap`](https://github.com/jamiesun/apt-tap)。`scoot-wasm` 与
+  [`scootship/apt-tap`](https://github.com/scootship/apt-tap)。`scoot-wasm` 与
   `scoot-edge` 现在都声明了 apt 的 `Depends: scoot`（与它们的 Homebrew
   formula 已有的依赖关系一致），因此 `apt install scoot-wasm`/`scoot-edge`
   会自动带上核心 agent。
@@ -82,13 +82,13 @@ English version: [CHANGELOG.md](../CHANGELOG.md)。
   文件名而非默认的 UUID，这正是 `job_id` 与 `session_id` 得以关联的基础（#186）。
 - **`scoot-edge` E3 打包（已完成）**：release workflow 会为每个 tag 版本构建、
   打包（`scoot-edge-<target>.tar.gz` + `.sha256`）并发布一个 `scoot-edge`
-  Homebrew formula（`brew install jamiesun/tap/scoot-edge`，依赖 `scoot`），
+  Homebrew formula（`brew install scootship/tap/scoot-edge`，依赖 `scoot`），
   与既有的 `scoot-wasm` 打包方式一致。`install.sh` 新增了 opt-in 的
   `SCOOT_INSTALL_EDGE` 变量，设置后会额外下载并安装 `scoot-edge`（与核心
   `scoot` 一起）；除非显式要求，否则永不安装。新增的可选 `apt` job（受
   `APT_TAP_TOKEN` 门控，与 Homebrew job 的 `HOMEBREW_TAP_TOKEN` 是同一种模式）
   会为每个 Linux 架构构建 `.deb` 包，推送到共享仓库
-  [`jamiesun/apt-tap`](https://github.com/jamiesun/apt-tap)——该仓库拥有 GPG
+  [`scootship/apt-tap`](https://github.com/scootship/apt-tap)——该仓库拥有 GPG
   签名密钥，并在每次推送后把签名后的 apt 索引发布到 GitHub Pages，至此
   #171 全部关闭。
 
@@ -192,8 +192,8 @@ English version: [CHANGELOG.md](../CHANGELOG.md)。
 - 发布流程现在会为每个目标单独发布一个 `scoot-wasm-<target>.tar.gz` 压缩包
   （外加 `.sha256`），在同一个 job 中通过 `-Dwasm-host=true` 构建。可选的独立
   Wasm 计算单元 host 现在是可下载产物，不再只能从源码构建。
-- 新增 Homebrew tap 发布 job（`brew install jamiesun/tap/scoot` 与
-  `brew install jamiesun/tap/scoot-wasm`）。`scoot-wasm` formula 依赖 `scoot`，
+- 新增 Homebrew tap 发布 job（`brew install scootship/tap/scoot` 与
+  `brew install scootship/tap/scoot-wasm`）。`scoot-wasm` formula 依赖 `scoot`，
   所以安装 host 会一并安装 agent；默认的 `wasm_host` 随后会从 `PATH` 解析
   `scoot-wasm`。该 job 仅在设置了 `HOMEBREW_TAP_TOKEN` secret 时运行，与可选的
   Docker Hub 发布保持一致。
@@ -374,14 +374,14 @@ English version: [CHANGELOG.md](../CHANGELOG.md)。
 
 - 完善首页/许可证元数据、信息图与双语用户指南（#6、#19、#36）
 
-[未发布]: https://github.com/jamiesun/scoot/compare/v0.9.1...HEAD
-[0.9.1]: https://github.com/jamiesun/scoot/compare/v0.9.0...v0.9.1
-[0.9.0]: https://github.com/jamiesun/scoot/compare/v0.8.0...v0.9.0
-[0.8.0]: https://github.com/jamiesun/scoot/compare/v0.7.0...v0.8.0
-[0.7.0]: https://github.com/jamiesun/scoot/compare/v0.6.0...v0.7.0
-[0.6.0]: https://github.com/jamiesun/scoot/compare/v0.5.0...v0.6.0
-[0.5.0]: https://github.com/jamiesun/scoot/compare/v0.4.0...v0.5.0
-[0.4.0]: https://github.com/jamiesun/scoot/compare/v0.3.0...v0.4.0
-[0.3.0]: https://github.com/jamiesun/scoot/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/jamiesun/scoot/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/jamiesun/scoot/compare/v0.0.2...v0.1.0
+[未发布]: https://github.com/scootship/scoot/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/scootship/scoot/compare/v0.9.0...v0.9.1
+[0.9.0]: https://github.com/scootship/scoot/compare/v0.8.0...v0.9.0
+[0.8.0]: https://github.com/scootship/scoot/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/scootship/scoot/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/scootship/scoot/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/scootship/scoot/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/scootship/scoot/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/scootship/scoot/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/scootship/scoot/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/scootship/scoot/compare/v0.0.2...v0.1.0

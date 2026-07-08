@@ -21,20 +21,20 @@ release archive plus its `.sha256` file, verifies the checksum, and installs the
 `scoot` binary.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jamiesun/scoot/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/scootship/scoot/main/install.sh | sh
 ```
 
 By default it installs to `/usr/local/bin` and uses `sudo` if needed. To install
 without sudo, choose a user-writable directory that is on your `PATH`:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jamiesun/scoot/main/install.sh | env SCOOT_INSTALL_DIR="$HOME/.local/bin" sh
+curl -fsSL https://raw.githubusercontent.com/scootship/scoot/main/install.sh | env SCOOT_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 Pin a specific release when reproducibility matters:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jamiesun/scoot/main/install.sh | env SCOOT_INSTALL_VERSION=v0.2.0 sh
+curl -fsSL https://raw.githubusercontent.com/scootship/scoot/main/install.sh | env SCOOT_INSTALL_VERSION=v0.2.0 sh
 ```
 
 Supported installer environment variables:
@@ -44,7 +44,7 @@ Supported installer environment variables:
 | `SCOOT_INSTALL_DIR` | `/usr/local/bin` | Destination directory for the binary. |
 | `SCOOT_INSTALL_VERSION` | `latest` | Release tag to install, with or without leading `v`. |
 | `SCOOT_INSTALL_BINARY` | `scoot` | Installed binary name. |
-| `SCOOT_INSTALL_REPO` | `jamiesun/scoot` | GitHub repository to download from. |
+| `SCOOT_INSTALL_REPO` | `scootship/scoot` | GitHub repository to download from. |
 | `SCOOT_INSTALL_EDGE` | unset (opt-in) | Set to any non-empty value to also download and install the optional `scoot-edge` fleet companion as `$SCOOT_INSTALL_DIR/scoot-edge`. Never installed unless explicitly requested. |
 
 ## Install With Homebrew (macOS)
@@ -52,7 +52,7 @@ Supported installer environment variables:
 A Homebrew tap publishes formulae for macOS:
 
 ```sh
-brew install jamiesun/tap/scoot
+brew install scootship/tap/scoot
 ```
 
 To also run compute-only Wasm tool packages (the `wasm_tool` action), install the
@@ -60,7 +60,7 @@ optional standalone host. Its formula depends on `scoot`, so this single command
 installs both the agent and the host:
 
 ```sh
-brew install jamiesun/tap/scoot-wasm
+brew install scootship/tap/scoot-wasm
 ```
 
 To also observe/dispatch to this Scoot from a management center, install the
@@ -68,7 +68,7 @@ optional standalone fleet companion. Its formula likewise depends on `scoot`,
 since `scoot-edge` launches the agent as a subprocess:
 
 ```sh
-brew install jamiesun/tap/scoot-edge
+brew install scootship/tap/scoot-edge
 ```
 
 All three land on Homebrew's `bin` (on your `PATH`), so the default
@@ -81,12 +81,12 @@ in either optional companion, keeping the default install minimal.
 
 `scoot`, the optional `scoot-wasm` host, and the optional `scoot-edge` fleet
 companion are all published to a shared apt repository,
-[`jamiesun/apt-tap`](https://github.com/jamiesun/apt-tap), for the `amd64`,
+[`scootship/apt-tap`](https://github.com/scootship/apt-tap), for the `amd64`,
 `arm64`, and `armhf` architectures. Add the repository once:
 
 ```sh
-curl -fsSL https://jamiesun.github.io/apt-tap/pubkey.gpg | sudo gpg --dearmor -o /usr/share/keyrings/jamiesun-apt-tap.gpg
-echo "deb [signed-by=/usr/share/keyrings/jamiesun-apt-tap.gpg] https://jamiesun.github.io/apt-tap stable main" | sudo tee /etc/apt/sources.list.d/jamiesun-apt-tap.list
+curl -fsSL https://scootship.github.io/apt-tap/pubkey.gpg | sudo gpg --dearmor -o /usr/share/keyrings/scootship-apt-tap.gpg
+echo "deb [signed-by=/usr/share/keyrings/scootship-apt-tap.gpg] https://scootship.github.io/apt-tap stable main" | sudo tee /etc/apt/sources.list.d/scootship-apt-tap.list
 sudo apt update
 ```
 
@@ -114,7 +114,7 @@ sudo apt install scoot-edge
 
 Unlike the Homebrew formulae above, apt resolves the `Depends: scoot` line
 itself, so installing `scoot-wasm` or `scoot-edge` pulls in `scoot`
-automatically without a separate command. `jamiesun/apt-tap` is a repository
+automatically without a separate command. `scootship/apt-tap` is a repository
 shared across several unrelated tools, the same shared-tap model
 `homebrew-tap` already uses above.
 
@@ -131,7 +131,7 @@ optional fleet companion.
 ## Build From Source
 
 ```sh
-git clone https://github.com/jamiesun/scoot.git
+git clone https://github.com/scootship/scoot.git
 cd scoot
 
 zig build              # produces ./zig-out/bin/scoot
@@ -177,8 +177,8 @@ Use these tags:
 
 | Tag form | Runtime base | Example |
 | --- | --- | --- |
-| `<version>`, `<major>.<minor>`, `<major>`, `latest` | minimal BusyBox/musl runtime | `ghcr.io/jamiesun/scoot:latest` |
-| `<version>-alpine`, `<major>.<minor>-alpine`, `<major>-alpine`, `latest-alpine` | Alpine runtime with `apk` available | `ghcr.io/jamiesun/scoot:latest-alpine` |
+| `<version>`, `<major>.<minor>`, `<major>`, `latest` | minimal BusyBox/musl runtime | `ghcr.io/scootship/scoot:latest` |
+| `<version>-alpine`, `<major>.<minor>-alpine`, `<major>-alpine`, `latest-alpine` | Alpine runtime with `apk` available | `ghcr.io/scootship/scoot:latest-alpine` |
 
 The image entrypoint is `scoot`, so arguments after the image name are normal
 Scoot CLI arguments. Always set `SCOOT_HOME` to an explicit mounted directory in
@@ -193,7 +193,7 @@ docker run --rm \
   -e SCOOT_HOME=/scoot \
   -e OPENAI_API_KEY \
   -v "$PWD/scoot-data:/scoot" \
-  ghcr.io/jamiesun/scoot:latest \
+  ghcr.io/scootship/scoot:latest \
   --version
 ```
 
@@ -227,7 +227,7 @@ docker run --rm \
   -e SCOOT_HOME=/scoot \
   -e OPENAI_API_KEY \
   -v "$PWD/scoot-data:/scoot" \
-  ghcr.io/jamiesun/scoot:latest \
+  ghcr.io/scootship/scoot:latest \
   -e "Inspect the mounted project and summarize obvious risks."
 ```
 
@@ -264,7 +264,7 @@ docker run --rm \
   -e SCOOT_HOME=/scoot \
   -e OPENAI_API_KEY \
   -v "$PWD/scoot-data:/scoot" \
-  ghcr.io/jamiesun/scoot:latest \
+  ghcr.io/scootship/scoot:latest \
   schedule run --ticks 1
 ```
 
@@ -282,7 +282,7 @@ docker run -d --name scoot \
   -e SCOOT_HOME=/scoot \
   -e OPENAI_API_KEY \
   -v "$PWD/scoot-data:/scoot" \
-  ghcr.io/jamiesun/scoot:latest \
+  ghcr.io/scootship/scoot:latest \
   daemon run
 ```
 
@@ -291,7 +291,7 @@ For `docker compose`:
 ```yaml
 services:
   scoot:
-    image: ghcr.io/jamiesun/scoot:latest
+    image: ghcr.io/scootship/scoot:latest
     command: ["daemon", "run"]
     restart: unless-stopped
     environment:

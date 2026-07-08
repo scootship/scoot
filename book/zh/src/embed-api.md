@@ -34,7 +34,7 @@ Scoot 才能自由演进引擎、配置 schema、压缩、工具、MCP/Wasm 集�
 
 ## 最小示例
 
-见 [`examples/embed/minimal.zig`](https://github.com/jamiesun/scoot/blob/main/examples/embed/minimal.zig)。
+见 [`examples/embed/minimal.zig`](https://github.com/scootship/scoot/blob/main/examples/embed/minimal.zig)。
 该示例会随 `zig build test` 编译，因此公共 API 漂移会被测试捕获。
 
 ```zig

@@ -3,7 +3,7 @@
 ### Install
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jamiesun/scoot/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/scootship/scoot/main/install.sh | sh
 ```
 
 Add `SCOOT_INSTALL_EDGE=1` to the same command to also install the optional
@@ -12,16 +12,16 @@ Add `SCOOT_INSTALL_EDGE=1` to the same command to also install the optional
 macOS (Homebrew):
 
 ```sh
-brew install jamiesun/tap/scoot          # the agent
-brew install jamiesun/tap/scoot-wasm      # optional Wasm compute-unit host (pulls in scoot)
-brew install jamiesun/tap/scoot-edge      # optional fleet companion (pulls in scoot)
+brew install scootship/tap/scoot          # the agent
+brew install scootship/tap/scoot-wasm      # optional Wasm compute-unit host (pulls in scoot)
+brew install scootship/tap/scoot-edge      # optional fleet companion (pulls in scoot)
 ```
 
 Debian/Ubuntu (apt, amd64/arm64/armhf):
 
 ```sh
-curl -fsSL https://jamiesun.github.io/apt-tap/pubkey.gpg | sudo gpg --dearmor -o /usr/share/keyrings/jamiesun-apt-tap.gpg
-echo "deb [signed-by=/usr/share/keyrings/jamiesun-apt-tap.gpg] https://jamiesun.github.io/apt-tap stable main" | sudo tee /etc/apt/sources.list.d/jamiesun-apt-tap.list
+curl -fsSL https://scootship.github.io/apt-tap/pubkey.gpg | sudo gpg --dearmor -o /usr/share/keyrings/scootship-apt-tap.gpg
+echo "deb [signed-by=/usr/share/keyrings/scootship-apt-tap.gpg] https://scootship.github.io/apt-tap stable main" | sudo tee /etc/apt/sources.list.d/scootship-apt-tap.list
 sudo apt update
 sudo apt install scoot          # the agent
 sudo apt install scoot-wasm     # optional Wasm compute-unit host (pulls in scoot)

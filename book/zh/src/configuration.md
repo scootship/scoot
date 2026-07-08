@@ -16,7 +16,7 @@ Scoot 从其运行目录读取配置，并在缺失时回退到内置默认值�
 
 **合并语义：** 加载是 **按节、按字段** 进行的。任何缺失的节或字段都回退到其内置默认值，
 并且 **未知字段会被忽略**。这意味着部分配置始终有效——你只需指定想要改动的部分。
-从 [`config.example.toml`](https://github.com/jamiesun/scoot/blob/main/config.example.toml) 开始。
+从 [`config.example.toml`](https://github.com/scootship/scoot/blob/main/config.example.toml) 开始。
 
 随时运行 `scoot config` 可打印 *解析出的* 运行目录与后端配置（密钥已脱敏）。
 
@@ -518,7 +518,7 @@ printf '%s' "sk-..." > ~/.scoot/token
 
 ## 带注释的示例
 
-仓库附带一份完整注释的 [`config.example.toml`](https://github.com/jamiesun/scoot/blob/main/config.example.toml)。
+仓库附带一份完整注释的 [`config.example.toml`](https://github.com/scootship/scoot/blob/main/config.example.toml)。
 复制它并编辑：
 
 ```sh

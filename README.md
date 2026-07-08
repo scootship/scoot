@@ -63,13 +63,13 @@ See [Built-in Tools](book/en/src/tools.md) for the full list.
 **1. Install.** One line installs the latest release for your platform:
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jamiesun/scoot/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/scootship/scoot/main/install.sh | sh
 ```
 
 On macOS you can use Homebrew instead:
 
 ```sh
-brew install jamiesun/tap/scoot
+brew install scootship/tap/scoot
 ```
 
 Prefer Docker, apt (scoot, scoot-wasm, and scoot-edge are all published

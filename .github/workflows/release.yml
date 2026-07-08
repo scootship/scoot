@@ -187,7 +187,7 @@ jobs:
       # publish path. HOMEBREW_TAP_REPO is the `homebrew-<tap>` repository that
       # backs `brew install <owner>/<tap>/<formula>`.
       HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-      HOMEBREW_TAP_REPO: jamiesun/homebrew-tap
+      HOMEBREW_TAP_REPO: scootship/homebrew-tap
     steps:
       - name: Download release artifacts
         if: ${{ env.HOMEBREW_TAP_TOKEN != '' }}
@@ -201,7 +201,7 @@ jobs:
           set -euo pipefail
           TAG="$GITHUB_REF_NAME"          # e.g. v0.4.0
           VERSION="${TAG#v}"              # e.g. 0.4.0
-          base="https://github.com/jamiesun/scoot/releases/download/${TAG}"
+          base="https://github.com/scootship/scoot/releases/download/${TAG}"
 
           # First whitespace field of the matching `.sha256` artifact file.
           sha() {
@@ -224,7 +224,7 @@ jobs:
           cat > tap/Formula/scoot.rb <<EOF
           class Scoot < Formula
             desc "Lightweight, local-first, auditable AI agent daemon and CLI in pure Zig"
-            homepage "https://github.com/jamiesun/scoot"
+            homepage "https://github.com/scootship/scoot"
             version "${VERSION}"
             license "MIT"
 
@@ -251,12 +251,12 @@ jobs:
           cat > tap/Formula/scoot-wasm.rb <<EOF
           class ScootWasm < Formula
             desc "Optional standalone Wasm compute-unit host for scoot"
-            homepage "https://github.com/jamiesun/scoot"
+            homepage "https://github.com/scootship/scoot"
             version "${VERSION}"
             license "MIT"
 
             # Installing the host pulls in the agent so wasm_tool works end-to-end.
-            depends_on "jamiesun/tap/scoot"
+            depends_on "scootship/tap/scoot"
 
             on_macos do
               if Hardware::CPU.arm?
@@ -281,13 +281,13 @@ jobs:
           cat > tap/Formula/scoot-edge.rb <<EOF
           class ScootEdge < Formula
             desc "Optional standalone fleet companion (status heartbeat + job dispatch) for scoot"
-            homepage "https://github.com/jamiesun/scoot"
+            homepage "https://github.com/scootship/scoot"
             version "${VERSION}"
             license "MIT"
 
             # scoot-edge launches the agent as a subprocess, so installing it
             # pulls in scoot for a working end-to-end setup.
-            depends_on "jamiesun/tap/scoot"
+            depends_on "scootship/tap/scoot"
 
             on_macos do
               if Hardware::CPU.arm?
@@ -329,7 +329,7 @@ jobs:
       # Set APT_TAP_TOKEN (a PAT with push access to the apt-tap repo) to
       # enable this job. Without it the job no-ops, mirroring the optional
       # Homebrew tap / Docker Hub publish paths. APT_TAP_REPO is the shared
-      # apt repository (jamiesun/apt-tap, one suite shared across unrelated
+      # apt repository (scootship/apt-tap, one suite shared across unrelated
       # projects, mirroring homebrew-tap) that backs `apt install scoot`,
       # `apt install scoot-wasm`, and `apt install scoot-edge` once a user
       # has added its Pages URL as an apt source (see
@@ -338,7 +338,7 @@ jobs:
       # the index whenever pool/ changes, keeping the GPG private key's
       # blast radius confined to a single repo.
       APT_TAP_TOKEN: ${{ secrets.APT_TAP_TOKEN }}
-      APT_TAP_REPO: jamiesun/apt-tap
+      APT_TAP_REPO: scootship/apt-tap
     steps:
       - name: Download release artifacts
         if: ${{ env.APT_TAP_TOKEN != '' }}
@@ -393,7 +393,7 @@ jobs:
               printf 'Architecture: %s\n' "$deb_arch"
               [ -n "$depends" ] && printf 'Depends: %s\n' "$depends"
               printf 'Maintainer: Jett Wang <jamiesun.net@gmail.com>\n'
-              printf 'Homepage: https://github.com/jamiesun/scoot\n'
+              printf 'Homepage: https://github.com/scootship/scoot\n'
               printf '%b\n' "$description"
             } > "$pkgdir/DEBIAN/control"
 
