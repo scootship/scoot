@@ -2,7 +2,7 @@
 
 English version: [EDGE.md](EDGE.md)
 
-状态：**E1 已基本实现；E2 任务派发已实现；E3 打包已实现。** E0 边界已经签字，当前已有一个独立、显式 opt-in 的 `scoot-edge` 伴生程序，需通过 `zig build -Dedge=true` 构建。它可以在本地生成一次仅报告态的 status 心跳，用逐节点 bearer token 把该心跳 `post-once` 到 HTTPS endpoint，并能以 **`run` 持续心跳循环**按固定间隔向外拨出上报：遇到瞬时失败时采用有界的抖动退避（绝不让循环崩溃，也绝不开启监听端口）。心跳还可携带一个**显式 opt-in、仅作建议的 `node` 能力描述符**（`--report-capabilities`），供能力感知路由使用。一个刻意命名的 `--allow-insecure-http` 开关只用于本地 / dev loopback 环境对接纯 HTTP center；即便带上该开关，非 loopback 的 `http://` URL 也会被拒绝，生产仍保持 HTTPS-only。`scoot-edge dispatch`（也可通过 `run --enable-jobs` 达到同样效果）现在会轮询一次 `GET` 任务 lease，通过 `scoot --unattended -e "<goal>"` 执行 0..N 个任务、cwd 被限制在 `edge.job_root` 内，并把 `job_event` 上报回去——全程带有有界、幂等、可追溯的落地记录（#186）。它现在与 `scoot-wasm` 用同样的方式发布：独立的 `scoot-edge-<target>.tar.gz` release 压缩包、一个 Homebrew formula、`install.sh` 里 opt-in 的 `SCOOT_INSTALL_EDGE` 开关，以及共享 apt 仓库 [`jamiesun/apt-tap`](https://github.com/jamiesun/apt-tap) 上的一个 `.deb` 包——默认永远不安装。audit 正文搬运仍然刻意未实现，并继续受下方前置条件门控。
+状态：**E1 已基本实现；E2 任务派发已实现；E3 打包已实现。** E0 边界已经签字，当前已有一个独立、显式 opt-in 的 `scoot-edge` 伴生程序，需通过 `zig build -Dedge=true` 构建。它可以在本地生成一次仅报告态的 status 心跳，用逐节点 bearer token 把该心跳 `post-once` 到 HTTPS endpoint，并能以 **`run` 持续心跳循环**按固定间隔向外拨出上报：遇到瞬时失败时采用有界的抖动退避（绝不让循环崩溃，也绝不开启监听端口）。心跳还可携带一个**显式 opt-in、仅作建议的 `node` 能力描述符**（`--report-capabilities`），供能力感知路由使用。一个刻意命名的 `--allow-insecure-http` 开关只用于本地 / dev loopback 环境对接纯 HTTP center；即便带上该开关，非 loopback 的 `http://` URL 也会被拒绝，生产仍保持 HTTPS-only。`scoot-edge dispatch`（也可通过 `run --enable-jobs` 达到同样效果）现在会轮询一次 `GET` 任务 lease，通过 `scoot --unattended -e "<goal>"` 执行 0..N 个任务、cwd 被限制在 `edge.job_root` 内，并把 `job_event` 上报回去——全程带有有界、幂等、可追溯的落地记录（#186）。它现在与 `scoot-wasm` 用同样的方式发布：独立的 `scoot-edge-<target>.tar.gz` release 压缩包、一个 Homebrew formula、`install.sh` 里 opt-in 的 `SCOOT_INSTALL_EDGE` 开关，以及共享 apt 仓库 [`scootship/apt-tap`](https://github.com/scootship/apt-tap) 上的一个 `.deb` 包——默认永远不安装。audit 正文搬运仍然刻意未实现，并继续受下方前置条件门控。
 
 ## 一句话讲明白
 
@@ -233,12 +233,12 @@ edge **只经公共发射接口与只读日志**驱动 Scoot。它不得 import 
 - **E3：✅ 已实现。** 打包：`install.sh` 新增了 opt-in 的 `SCOOT_INSTALL_EDGE`
   变量（默认仍然不安装），release workflow 会为每个 tag 版本构建、打包
   （`scoot-edge-<target>.tar.gz`）并发布一个 `scoot-edge` Homebrew formula
-  （`brew install jamiesun/tap/scoot-edge`，依赖 `scoot`），与既有的
+  （`brew install scootship/tap/scoot-edge`，依赖 `scoot`），与既有的
   `scoot-wasm` 打包方式一致。apt 包补上了最后一块拼图：release workflow 里的
   `apt` job（受可选的 `APT_TAP_TOKEN` 密钥门控，与 Homebrew job 的
   `HOMEBREW_TAP_TOKEN` 是同一种模式）会为每个 Linux 架构（`amd64`、`arm64`、
   `armhf`）构建一个 `.deb`，推送到共享仓库
-  [`jamiesun/apt-tap`](https://github.com/jamiesun/apt-tap) 的 `pool/` 目录。
+  [`scootship/apt-tap`](https://github.com/scootship/apt-tap) 的 `pool/` 目录。
   该仓库——一个 apt suite 由多个不相关工具共享，与 `homebrew-tap` 的
   “一个仓库、多个 formula”模型一致——拥有 GPG 签名密钥；它自己的 workflow
   会在每次收到推送后重新生成并发布签名后的 `dists/` 索引到 GitHub Pages，

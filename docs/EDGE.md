@@ -20,7 +20,7 @@ production remains HTTPS-only. `scoot-edge dispatch` (also reachable via `run
 It is published like `scoot-wasm`: a separate `scoot-edge-<target>.tar.gz`
 release archive, a Homebrew formula, an opt-in `SCOOT_INSTALL_EDGE` flag for
 `install.sh`, and a `.deb` package on the shared
-[`jamiesun/apt-tap`](https://github.com/jamiesun/apt-tap) apt repository —
+[`scootship/apt-tap`](https://github.com/scootship/apt-tap) apt repository —
 never installed by default. Audit-body shipping remains intentionally
 unimplemented and gated by the prerequisites below.
 
@@ -464,13 +464,13 @@ separate, independently-useful core changes, but E1/E2 are gated on them.
   `SCOOT_INSTALL_EDGE` variable (still never installed by default), and the
   release workflow builds, archives (`scoot-edge-<target>.tar.gz`), and
   publishes a `scoot-edge` Homebrew formula (`brew install
-  jamiesun/tap/scoot-edge`, depending on `scoot`) alongside every tagged
+  scootship/tap/scoot-edge`, depending on `scoot`) alongside every tagged
   release, mirroring the existing `scoot-wasm` packaging. An apt package
   closes out the last open item: the release workflow's `apt` job (gated by
   an optional `APT_TAP_TOKEN` secret, mirroring the Homebrew job's optional
   `HOMEBREW_TAP_TOKEN`) builds a `.deb` per Linux architecture (`amd64`,
   `arm64`, `armhf`) and pushes it into the shared
-  [`jamiesun/apt-tap`](https://github.com/jamiesun/apt-tap) repository's
+  [`scootship/apt-tap`](https://github.com/scootship/apt-tap) repository's
   `pool/`. That repository — one apt suite shared across several unrelated
   tools, mirroring `homebrew-tap`'s one-repo-many-formulae model — owns the
   GPG signing key; its own workflow regenerates and publishes the signed

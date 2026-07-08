@@ -85,7 +85,7 @@ Scoot keeps everything under `~/.scoot` by default. Override it with the
   state/           # sessions, daemon lifecycle, scheduler state
 ```
 
-Start from [`config.example.toml`](https://github.com/jamiesun/scoot/blob/main/config.example.toml) — copy it to
+Start from [`config.example.toml`](https://github.com/scootship/scoot/blob/main/config.example.toml) — copy it to
 `~/.scoot/config.toml` and edit.
 
 ## Design Principles

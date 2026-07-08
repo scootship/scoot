@@ -18,7 +18,7 @@ Within that directory, configuration is loaded in this order:
 **Merge semantics:** loading is **per-section and per-field**. Any missing
 section or field falls back to its built-in default, and **unknown fields are
 ignored**. This means a partial config is always valid — you only specify what
-you want to change. Start from [`config.example.toml`](https://github.com/jamiesun/scoot/blob/main/config.example.toml).
+you want to change. Start from [`config.example.toml`](https://github.com/scootship/scoot/blob/main/config.example.toml).
 
 Run `scoot config` at any time to print the *resolved* runtime directory and
 backend configuration (with secrets redacted).
@@ -562,7 +562,7 @@ when `config.toml` is absent). The structure mirrors the TOML sections:
 
 ## Annotated Example
 
-The repository ships a fully commented [`config.example.toml`](https://github.com/jamiesun/scoot/blob/main/config.example.toml).
+The repository ships a fully commented [`config.example.toml`](https://github.com/scootship/scoot/blob/main/config.example.toml).
 Copy it and edit:
 
 ```sh

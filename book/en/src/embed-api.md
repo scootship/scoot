@@ -35,7 +35,7 @@ the CLI.
 
 ## Minimal Example
 
-See [`examples/embed/minimal.zig`](https://github.com/jamiesun/scoot/blob/main/examples/embed/minimal.zig).
+See [`examples/embed/minimal.zig`](https://github.com/scootship/scoot/blob/main/examples/embed/minimal.zig).
 The example is compiled by `zig build test`, so public API drift is caught.
 
 ```zig

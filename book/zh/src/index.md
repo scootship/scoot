@@ -79,7 +79,7 @@ Scoot 默认把所有内容放在 `~/.scoot` 下。可用 `--scoot-home` 标志�
   state/           # sessions, daemon lifecycle, scheduler state
 ```
 
-从 [`config.example.toml`](https://github.com/jamiesun/scoot/blob/main/config.example.toml) 开始——把它复制到
+从 [`config.example.toml`](https://github.com/scootship/scoot/blob/main/config.example.toml) 开始——把它复制到
 `~/.scoot/config.toml` 再编辑。
 
 ## 设计原则

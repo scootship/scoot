@@ -4,7 +4,7 @@
 binary still does **not** load or execute Wasm, but the optional
 `scoot-wasm` binary can execute the current integer, floating-point, and WASI
 host subset when built with `-Dwasm-host=true`. The full reference is
-[`docs/WASM_TOOLS.md`](https://github.com/jamiesun/scoot/blob/main/docs/WASM_TOOLS.md); this is the overview.
+[`docs/WASM_TOOLS.md`](https://github.com/scootship/scoot/blob/main/docs/WASM_TOOLS.md); this is the overview.
 
 The goal is a small, local, **reviewable** boundary for third-party tools —
 deliberately smaller than MCP or Wassette — so a package can be inspected and

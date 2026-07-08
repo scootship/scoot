@@ -59,13 +59,13 @@ HTTP 请求、调用技能等。它无法凭空造出绕过策略门的能力。
 **1. 安装。** 一行命令安装适合你平台的 latest release：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jamiesun/scoot/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/scootship/scoot/main/install.sh | sh
 ```
 
 macOS 也可以用 Homebrew：
 
 ```sh
-brew install jamiesun/tap/scoot
+brew install scootship/tap/scoot
 ```
 
 想用 Docker、apt（scoot、scoot-wasm、scoot-edge 都已发布）、可选的 Wasm host，或从源码编译更小的构建？见

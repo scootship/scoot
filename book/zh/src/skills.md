@@ -1,6 +1,6 @@
 # 技能
 
-**技能（skill）**是一个本地目录，装着特定任务的指令，扩展代理「会做什么」 —— 但**不**引入任何特权执行通道。规范参考（front matter 字段、打包、校验规则）见 [`docs/SKILLS.md`](https://github.com/jamiesun/scoot/blob/main/docs/SKILLS.md)；本页是实操概览。
+**技能（skill）**是一个本地目录，装着特定任务的指令，扩展代理「会做什么」 —— 但**不**引入任何特权执行通道。规范参考（front matter 字段、打包、校验规则）见 [`docs/SKILLS.md`](https://github.com/scootship/scoot/blob/main/docs/SKILLS.md)；本页是实操概览。
 
 ## 技能长什么样
 
@@ -77,4 +77,4 @@ scoot skills pack path/to/my-skill my-skill.scoot-skill.tar
 
 `skills check` 只校验结构，不执行任何东西。`skills pack` 导出一个带 `.scoot-skill.json` 审查清单的 tar（元数据、文件条目、大小，以及一条策略说明：技能脚本不绕过策略门，而读取指令是一次原生的、受收口的读取）。
 
-起步模板：[`docs/examples/skills/minimal`](https://github.com/jamiesun/scoot/blob/main/docs/examples/skills/minimal/SKILL.md) 与 [`docs/examples/skills/metadata`](https://github.com/jamiesun/scoot/blob/main/docs/examples/skills/metadata/SKILL.md)。
+起步模板：[`docs/examples/skills/minimal`](https://github.com/scootship/scoot/blob/main/docs/examples/skills/minimal/SKILL.md) 与 [`docs/examples/skills/metadata`](https://github.com/scootship/scoot/blob/main/docs/examples/skills/metadata/SKILL.md)。

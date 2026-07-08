@@ -18,20 +18,20 @@ Scoot 以单个自包含二进制分发。你可以从源码构建，也可以�
 文件，校验通过后安装 `scoot` 二进制。
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jamiesun/scoot/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/scootship/scoot/main/install.sh | sh
 ```
 
 默认安装到 `/usr/local/bin`，必要时会使用 `sudo`。如果想避免 sudo，请指定一个
 已经在 `PATH` 中的用户可写目录：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jamiesun/scoot/main/install.sh | env SCOOT_INSTALL_DIR="$HOME/.local/bin" sh
+curl -fsSL https://raw.githubusercontent.com/scootship/scoot/main/install.sh | env SCOOT_INSTALL_DIR="$HOME/.local/bin" sh
 ```
 
 需要可复现安装时，可以固定版本：
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/jamiesun/scoot/main/install.sh | env SCOOT_INSTALL_VERSION=v0.2.0 sh
+curl -fsSL https://raw.githubusercontent.com/scootship/scoot/main/install.sh | env SCOOT_INSTALL_VERSION=v0.2.0 sh
 ```
 
 安装脚本支持的环境变量：
@@ -41,7 +41,7 @@ curl -fsSL https://raw.githubusercontent.com/jamiesun/scoot/main/install.sh | en
 | `SCOOT_INSTALL_DIR` | `/usr/local/bin` | 二进制安装目录。 |
 | `SCOOT_INSTALL_VERSION` | `latest` | 要安装的 release tag，可带或不带开头的 `v`。 |
 | `SCOOT_INSTALL_BINARY` | `scoot` | 安装后的二进制名称。 |
-| `SCOOT_INSTALL_REPO` | `jamiesun/scoot` | 下载 release 的 GitHub 仓库。 |
+| `SCOOT_INSTALL_REPO` | `scootship/scoot` | 下载 release 的 GitHub 仓库。 |
 | `SCOOT_INSTALL_EDGE` | 未设置（opt-in） | 设为任意非空值时，额外下载并安装可选的 `scoot-edge` 舰队伴生程序到 `$SCOOT_INSTALL_DIR/scoot-edge`。除非显式要求，否则永不安装。 |
 
 ## 用 Homebrew 安装（macOS）
@@ -49,21 +49,21 @@ curl -fsSL https://raw.githubusercontent.com/jamiesun/scoot/main/install.sh | en
 一个 Homebrew tap 为 macOS 发布 formula：
 
 ```sh
-brew install jamiesun/tap/scoot
+brew install scootship/tap/scoot
 ```
 
 如果还要运行只做计算的 Wasm 工具包（`wasm_tool` action），再安装可选的独立 host。
 它的 formula 依赖 `scoot`，所以这一条命令会同时装上 agent 和 host：
 
 ```sh
-brew install jamiesun/tap/scoot-wasm
+brew install scootship/tap/scoot-wasm
 ```
 
 如果还想让管理中心观测 / 派发任务到这台 Scoot，再安装可选的独立舰队伴生程序。
 它的 formula 同样依赖 `scoot`，因为 `scoot-edge` 会把 agent 当子进程启动：
 
 ```sh
-brew install jamiesun/tap/scoot-edge
+brew install scootship/tap/scoot-edge
 ```
 
 三者都会落在 Homebrew 的 `bin`（已在 `PATH` 上），因此默认的
@@ -76,12 +76,12 @@ brew install jamiesun/tap/scoot-edge
 
 `scoot`、可选的 `scoot-wasm` host，以及可选的 `scoot-edge` 舰队伴生程序，
 现在都发布到了同一个共享的 apt 仓库
-[`jamiesun/apt-tap`](https://github.com/jamiesun/apt-tap)，覆盖
+[`scootship/apt-tap`](https://github.com/scootship/apt-tap)，覆盖
 `amd64`、`arm64`、`armhf` 三种架构。先添加一次仓库源：
 
 ```sh
-curl -fsSL https://jamiesun.github.io/apt-tap/pubkey.gpg | sudo gpg --dearmor -o /usr/share/keyrings/jamiesun-apt-tap.gpg
-echo "deb [signed-by=/usr/share/keyrings/jamiesun-apt-tap.gpg] https://jamiesun.github.io/apt-tap stable main" | sudo tee /etc/apt/sources.list.d/jamiesun-apt-tap.list
+curl -fsSL https://scootship.github.io/apt-tap/pubkey.gpg | sudo gpg --dearmor -o /usr/share/keyrings/scootship-apt-tap.gpg
+echo "deb [signed-by=/usr/share/keyrings/scootship-apt-tap.gpg] https://scootship.github.io/apt-tap stable main" | sudo tee /etc/apt/sources.list.d/scootship-apt-tap.list
 sudo apt update
 ```
 
@@ -107,7 +107,7 @@ sudo apt install scoot-edge
 
 和上面的 Homebrew formula 不同，apt 会自己解析 `Depends: scoot` 这一行，
 所以安装 `scoot-wasm` 或 `scoot-edge` 会自动带上 `scoot`，不需要额外一条命令。
-`jamiesun/apt-tap` 和上面的 `homebrew-tap` 一样，是多个不相关工具共享的同一个
+`scootship/apt-tap` 和上面的 `homebrew-tap` 一样，是多个不相关工具共享的同一个
 仓库。
 
 ## 发布构建变体
@@ -121,7 +121,7 @@ sudo apt install scoot-edge
 ## 从源码构建
 
 ```sh
-git clone https://github.com/jamiesun/scoot.git
+git clone https://github.com/scootship/scoot.git
 cd scoot
 
 zig build              # produces ./zig-out/bin/scoot
@@ -166,8 +166,8 @@ scoot --version
 
 | 标签形式 | 运行时基础镜像 | 示例 |
 | --- | --- | --- |
-| `<version>`、`<major>.<minor>`、`<major>`、`latest` | 极简 BusyBox/musl 运行时 | `ghcr.io/jamiesun/scoot:latest` |
-| `<version>-alpine`、`<major>.<minor>-alpine`、`<major>-alpine`、`latest-alpine` | 带 `apk` 的 Alpine 运行时 | `ghcr.io/jamiesun/scoot:latest-alpine` |
+| `<version>`、`<major>.<minor>`、`<major>`、`latest` | 极简 BusyBox/musl 运行时 | `ghcr.io/scootship/scoot:latest` |
+| `<version>-alpine`、`<major>.<minor>-alpine`、`<major>-alpine`、`latest-alpine` | 带 `apk` 的 Alpine 运行时 | `ghcr.io/scootship/scoot:latest-alpine` |
 
 镜像的 entrypoint 是 `scoot`，因此镜像名后面的参数就是普通 Scoot CLI 参数。
 容器里建议始终显式设置 `SCOOT_HOME` 并挂载一个运行目录，避免 `config.toml`、
@@ -181,7 +181,7 @@ docker run --rm \
   -e SCOOT_HOME=/scoot \
   -e OPENAI_API_KEY \
   -v "$PWD/scoot-data:/scoot" \
-  ghcr.io/jamiesun/scoot:latest \
+  ghcr.io/scootship/scoot:latest \
   --version
 ```
 
@@ -213,7 +213,7 @@ docker run --rm \
   -e SCOOT_HOME=/scoot \
   -e OPENAI_API_KEY \
   -v "$PWD/scoot-data:/scoot" \
-  ghcr.io/jamiesun/scoot:latest \
+  ghcr.io/scootship/scoot:latest \
   -e "Inspect the mounted project and summarize obvious risks."
 ```
 
@@ -250,7 +250,7 @@ docker run --rm \
   -e SCOOT_HOME=/scoot \
   -e OPENAI_API_KEY \
   -v "$PWD/scoot-data:/scoot" \
-  ghcr.io/jamiesun/scoot:latest \
+  ghcr.io/scootship/scoot:latest \
   schedule run --ticks 1
 ```
 
@@ -265,7 +265,7 @@ docker run -d --name scoot \
   -e SCOOT_HOME=/scoot \
   -e OPENAI_API_KEY \
   -v "$PWD/scoot-data:/scoot" \
-  ghcr.io/jamiesun/scoot:latest \
+  ghcr.io/scootship/scoot:latest \
   daemon run
 ```
 
@@ -274,7 +274,7 @@ docker run -d --name scoot \
 ```yaml
 services:
   scoot:
-    image: ghcr.io/jamiesun/scoot:latest
+    image: ghcr.io/scootship/scoot:latest
     command: ["daemon", "run"]
     restart: unless-stopped
     environment:

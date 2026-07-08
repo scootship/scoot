@@ -1,6 +1,6 @@
 # 调度与守护进程
 
-Scoot 可通过前台守护循环运行**无人值守**的调度任务。自主执行**默认关闭** —— 必须显式启用。完整的生命周期/恢复参考见 [`docs/DAEMON.md`](https://github.com/jamiesun/scoot/blob/main/docs/DAEMON.md)。
+Scoot 可通过前台守护循环运行**无人值守**的调度任务。自主执行**默认关闭** —— 必须显式启用。完整的生命周期/恢复参考见 [`docs/DAEMON.md`](https://github.com/scootship/scoot/blob/main/docs/DAEMON.md)。
 
 ## 应该使用哪种模式
 

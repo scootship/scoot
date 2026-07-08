@@ -2,7 +2,7 @@
 
 Scoot can run **unattended** scheduled jobs through a foreground daemon loop.
 Autonomy is **off by default** — you must explicitly enable it. The full
-lifecycle/recovery reference is [`docs/DAEMON.md`](https://github.com/jamiesun/scoot/blob/main/docs/DAEMON.md).
+lifecycle/recovery reference is [`docs/DAEMON.md`](https://github.com/scootship/scoot/blob/main/docs/DAEMON.md).
 
 ## Which Mode Should I Use?
 

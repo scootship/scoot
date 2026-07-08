@@ -33,7 +33,7 @@ heading when cutting a release.
 - The `apt` release job now packages the core `scoot` binary and the
   optional `scoot-wasm` host as `.deb`s alongside the existing `scoot-edge`
   package, all pushed to the shared
-  [`jamiesun/apt-tap`](https://github.com/jamiesun/apt-tap) repository.
+  [`scootship/apt-tap`](https://github.com/scootship/apt-tap) repository.
   `scoot-wasm` and `scoot-edge` now declare an apt `Depends: scoot`
   (matching the dependency already expressed by their Homebrew formulae),
   so `apt install scoot-wasm`/`scoot-edge` pulls in the core agent
@@ -95,14 +95,14 @@ heading when cutting a release.
   `job_id` ↔ `session_id` correlation possible (#186).
 - **`scoot-edge` E3 packaging (complete)**: the release workflow builds,
   archives (`scoot-edge-<target>.tar.gz` + `.sha256`), and publishes a
-  `scoot-edge` Homebrew formula (`brew install jamiesun/tap/scoot-edge`,
+  `scoot-edge` Homebrew formula (`brew install scootship/tap/scoot-edge`,
   depending on `scoot`) for every tagged release, mirroring the existing
   `scoot-wasm` packaging. `install.sh` gained an opt-in `SCOOT_INSTALL_EDGE`
   variable that additionally downloads and installs `scoot-edge` alongside
   core `scoot`; it is never installed unless explicitly requested. A new
   optional `apt` job (gated by `APT_TAP_TOKEN`, mirroring the Homebrew job's
   `HOMEBREW_TAP_TOKEN`) builds a `.deb` per Linux architecture and pushes it
-  to the shared [`jamiesun/apt-tap`](https://github.com/jamiesun/apt-tap)
+  to the shared [`scootship/apt-tap`](https://github.com/scootship/apt-tap)
   repository, which owns the GPG signing key and publishes the signed apt
   index to GitHub Pages on every push, closing out #171.
 
@@ -266,8 +266,8 @@ heading when cutting a release.
   (plus `.sha256`) for every target, built in the same job via
   `-Dwasm-host=true`. The optional standalone Wasm compute-unit host is now a
   downloadable artifact, not a build-from-source-only binary.
-- Added a Homebrew tap publish job (`brew install jamiesun/tap/scoot` and
-  `brew install jamiesun/tap/scoot-wasm`). The `scoot-wasm` formula depends on
+- Added a Homebrew tap publish job (`brew install scootship/tap/scoot` and
+  `brew install scootship/tap/scoot-wasm`). The `scoot-wasm` formula depends on
   `scoot`, so installing the host also installs the agent; the default
   `wasm_host` then resolves `scoot-wasm` from `PATH`. The job no-ops unless a
   `HOMEBREW_TAP_TOKEN` secret is set, mirroring the optional Docker Hub publish.
@@ -467,14 +467,14 @@ First feature release since `v0.0.2` (which only carried release-workflow plumbi
 
 - Polished homepage/license metadata, infographic, bilingual user guide (#6, #19, #36)
 
-[Unreleased]: https://github.com/jamiesun/scoot/compare/v0.9.1...HEAD
-[0.9.1]: https://github.com/jamiesun/scoot/compare/v0.9.0...v0.9.1
-[0.9.0]: https://github.com/jamiesun/scoot/compare/v0.8.0...v0.9.0
-[0.8.0]: https://github.com/jamiesun/scoot/compare/v0.7.0...v0.8.0
-[0.7.0]: https://github.com/jamiesun/scoot/compare/v0.6.0...v0.7.0
-[0.6.0]: https://github.com/jamiesun/scoot/compare/v0.5.0...v0.6.0
-[0.5.0]: https://github.com/jamiesun/scoot/compare/v0.4.0...v0.5.0
-[0.4.0]: https://github.com/jamiesun/scoot/compare/v0.3.0...v0.4.0
-[0.3.0]: https://github.com/jamiesun/scoot/compare/v0.2.0...v0.3.0
-[0.2.0]: https://github.com/jamiesun/scoot/compare/v0.1.0...v0.2.0
-[0.1.0]: https://github.com/jamiesun/scoot/compare/v0.0.2...v0.1.0
+[Unreleased]: https://github.com/scootship/scoot/compare/v0.9.1...HEAD
+[0.9.1]: https://github.com/scootship/scoot/compare/v0.9.0...v0.9.1
+[0.9.0]: https://github.com/scootship/scoot/compare/v0.8.0...v0.9.0
+[0.8.0]: https://github.com/scootship/scoot/compare/v0.7.0...v0.8.0
+[0.7.0]: https://github.com/scootship/scoot/compare/v0.6.0...v0.7.0
+[0.6.0]: https://github.com/scootship/scoot/compare/v0.5.0...v0.6.0
+[0.5.0]: https://github.com/scootship/scoot/compare/v0.4.0...v0.5.0
+[0.4.0]: https://github.com/scootship/scoot/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/scootship/scoot/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/scootship/scoot/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/scootship/scoot/compare/v0.0.2...v0.1.0
