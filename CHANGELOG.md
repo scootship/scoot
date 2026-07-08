@@ -16,6 +16,21 @@ heading when cutting a release.
 
 ## [Unreleased]
 
+## [0.9.2] - 2026-07-08
+
+### Changed
+
+- The repository moved from `jamiesun/scoot` to the
+  [`scootship`](https://github.com/scootship) organization
+  ([`scootship/scoot`](https://github.com/scootship/scoot)). All references
+  were updated accordingly ([#202]): the release workflow now publishes to
+  `scootship/homebrew-tap` and `scootship/apt-tap`, `install.sh` defaults to
+  `scootship/scoot`, and the install instructions across the README, release
+  footer, and bilingual docs use `brew install scootship/tap/...` and the
+  `scootship.github.io/apt-tap` apt source.
+
+[#202]: https://github.com/scootship/scoot/pull/202
+
 ## [0.9.1] - 2026-07-01
 
 ### Fixed
@@ -467,7 +482,8 @@ First feature release since `v0.0.2` (which only carried release-workflow plumbi
 
 - Polished homepage/license metadata, infographic, bilingual user guide (#6, #19, #36)
 
-[Unreleased]: https://github.com/scootship/scoot/compare/v0.9.1...HEAD
+[Unreleased]: https://github.com/scootship/scoot/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/scootship/scoot/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/scootship/scoot/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/scootship/scoot/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/scootship/scoot/compare/v0.7.0...v0.8.0
