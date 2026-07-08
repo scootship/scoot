@@ -15,6 +15,20 @@ English version: [CHANGELOG.md](../CHANGELOG.md)。
 
 ## [未发布]
 
+## [0.9.2] - 2026-07-08
+
+### 变更
+
+- 仓库从 `jamiesun/scoot` 迁移到
+  [`scootship`](https://github.com/scootship) 组织
+  （[`scootship/scoot`](https://github.com/scootship/scoot)），所有引用均已
+  同步更新（[#202]）：发布流程现在推送到 `scootship/homebrew-tap` 和
+  `scootship/apt-tap`，`install.sh` 默认仓库改为 `scootship/scoot`，README、
+  release 页脚及双语文档中的安装说明改用 `brew install scootship/tap/...`
+  与 `scootship.github.io/apt-tap` apt 源。
+
+[#202]: https://github.com/scootship/scoot/pull/202
+
 ## [0.9.1] - 2026-07-01
 
 ### 修复
@@ -374,7 +388,8 @@ English version: [CHANGELOG.md](../CHANGELOG.md)。
 
 - 完善首页/许可证元数据、信息图与双语用户指南（#6、#19、#36）
 
-[未发布]: https://github.com/scootship/scoot/compare/v0.9.1...HEAD
+[未发布]: https://github.com/scootship/scoot/compare/v0.9.2...HEAD
+[0.9.2]: https://github.com/scootship/scoot/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/scootship/scoot/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/scootship/scoot/compare/v0.8.0...v0.9.0
 [0.8.0]: https://github.com/scootship/scoot/compare/v0.7.0...v0.8.0
