@@ -163,15 +163,30 @@ Changing these boundaries requires an explicit roadmap-level decision.
 9. Wasm plugins run in a pure data-transform sandbox. The only channels are stdin (input), stdout/stderr (output), argv (configuration), and the process exit code. The host must not expose filesystem, network/socket, database, environment, clock, or randomness authority; any such import traps. A plugin's output must be a pure function of its (stdin, argv). If a plugin needs a timestamp, seed, or nonce, the host passes it as input bytes — never as an ambient syscall.
 10. Documentation changes must be bilingual.
 
+## Acceptance Matrix (Hard Rules)
+
+The roadmap must contain a Capability Coverage Matrix as its acceptance section: [docs/ROADMAP.md — Acceptance Matrix](docs/ROADMAP.md#acceptance-matrix-capability-coverage-matrix) ([中文](docs/ROADMAP.zh.md#验收矩阵业务能力覆盖矩阵)). The full matrix lives only there; this section states the binding rules.
+
+These are MUST-level requirements, not suggestions:
+
+1. Every top-level capability MUST have at least one happy-path E2E verification.
+2. Every high-risk capability MUST cover at least one failure path.
+3. Every permission-gated capability MUST be verified under at least two roles — in Scoot's model, at least `readonly` plus one of `guarded`/`unrestricted`.
+4. Every state-changing operation MUST verify recovery or rollback after at least one failure.
+5. Adding a top-level capability MUST ship with a matching E2E and a new matrix row; removing one MUST remove its row. A change that skips this is incomplete.
+
+The matrix constrains what must be proven, not which framework or test layout to use. Evidence cells MUST cite real test names or scripts — never invent coverage; record gaps as gaps.
+
 ## Extension Workflow
 
 1. Check [docs/ROADMAP.md](docs/ROADMAP.md) before adding capability.
 2. Identify whether the work extends an existing subsystem or needs a new one.
 3. Add focused tests with the smallest behavioral surface that proves the change.
-4. Validate inputs before executing external effects.
-5. If you added a new internal module, export it from `src/internal.zig`; export from `src/root.zig` only when deliberately changing the stable embedding API.
-6. Run `zig build` and `zig build test`.
-7. Update English and Chinese documentation together.
+4. If the change adds or removes a top-level capability, add the matching E2E and update the acceptance matrix in [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/ROADMAP.zh.md](docs/ROADMAP.zh.md) (see "Acceptance Matrix (Hard Rules)").
+5. Validate inputs before executing external effects.
+6. If you added a new internal module, export it from `src/internal.zig`; export from `src/root.zig` only when deliberately changing the stable embedding API.
+7. Run `zig build` and `zig build test`.
+8. Update English and Chinese documentation together.
 
 ## Style
 

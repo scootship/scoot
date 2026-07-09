@@ -221,6 +221,43 @@ The foundation is healthy when these are observable:
 - Secrets are never visible in config, logs, audit events, or errors.
 - The public package root stays small and intentionally stable.
 
+## Acceptance Matrix (Capability Coverage Matrix)
+
+This is the acceptance section of the roadmap: it registers every top-level capability and how far it is verified. It constrains *what must be proven*, never which framework, directory layout, or test style to use.
+
+> Coverage floor (hard rules — MUST level, never downgraded to suggestions):
+>
+> 1. Every top-level capability has at least one happy-path E2E verification.
+> 2. Every high-risk capability covers at least one failure path.
+> 3. Every permission-gated capability is verified under at least two roles. In Scoot's single-user model, "roles" are execution-policy modes: at minimum `readonly` plus one of `guarded`/`unrestricted`.
+> 4. Every state-changing operation verifies recovery or rollback after at least one failure.
+> 5. Every new top-level capability ships with its E2E and a row in this matrix; removing a capability removes its row. A change that skips this is incomplete.
+
+"E2E" here means driving the capability through its public entry — the agent loop with a scripted backend, the CLI/REPL/serve loop helpers under `zig build test`, or the playground suite against a live backend — not a pure function unit test. Evidence must point at real test names or scripts; unknown coverage is marked "to verify" and missing coverage is marked `❌ gap`.
+
+| Top-level capability | Risk | Happy-path E2E | Failure path | Policy-role coverage | Failure recovery/rollback | Evidence (tests/scripts) |
+| --- | --- | --- | --- | --- | --- | --- |
+| One-shot eval & ReACT loop (`scoot -e`) | High | ✅ | ✅ malformed step, denied action, max turns | ✅ `guarded` + `readonly` | ✅ corrective feedback re-drives the loop | `src/agent.zig` ("run: ReACT can use bash before final answer", "run: file_write to file_read to file_edit flow under guarded mode", "run: malformed backend step is corrected", "run: readonly file_write is denied and audited with no observation", "run: malformed file arguments can be corrected defensively"); live-backend suite: `playground/scripts/evaluate.sh` |
+| Interactive REPL | High | ✅ | ✅ backend failure mid-session | ✅ shares the runtime policy gate | ✅ continues after backend failure | `src/main.zig` ("replLoop: multiple turns skip blank lines exit and continue after backend failure", "policy check shares the runtime guard (no decision drift)") |
+| Built-in tools & execution sandbox | High | ✅ | ✅ hard timeouts, nonzero exit | ✅ `readonly` vs `guarded` tool categories | ✅ tool errors return as corrective observations | `src/tools/bash.zig` ("bash: hard timeout force-terminates and returns quickly"), `src/tools/http.zig` ("request hard timeout returns timed_out for blackhole address without hanging"), `src/policy.zig` ("evaluateTool:readonly allows only local reads..."), `src/agent.zig` ("run: invalid grep regex can be corrected defensively") |
+| Execution policy gate | High | ✅ allow path | ✅ catastrophic commands, SSRF, fail-closed unknowns | ✅ all three modes + privilege lattice | ✅ denials are audited and fed back | `src/policy.zig` (mode/lattice/SSRF tests), `src/agent.zig` ("run: dangerous command is denied, audited, and fed back"), `playground/scripts/policy-dry-runs.sh` |
+| LLM backend integration (`/v1/responses`) | High | ✅ scripted; live backend via playground | ✅ malformed response, backend error, request timeout | Not applicable (no permission surface of its own) | ✅ bounded eval retry | `src/llm.zig` ("parseCompletion surfaces refusal and rejects malformed without panic", "Client backend request timeout returns BackendError without hanging"), `src/main.zig` ("shouldRetryEvalError retries transient backend errors up to the limit"), `playground/scripts/check-backend.sh` |
+| Skills (discovery + native `skill` action) | Medium | ✅ | ✅ path/symlink escape denied, malformed front matter | ✅ activation works in `readonly`; skill scripts go through the sandbox | Not applicable (read-only capability; script side effects are covered by the tools row) | `src/skill.zig` (discovery/validation tests), `src/agent.zig` ("skill action reads loaded skill instructions in readonly and denies path escapes", "skill action denies symlink escape file") |
+| Schedule & unattended jobs | High | ✅ | ✅ malformed cron rejected | ✅ `guarded`→`readonly` coercion + argv clamp | To verify: a failing job must leave the loop alive | `src/schedule.zig` ("tick: fires only due jobs and advances state", "cronValid: malformed expressions are rejected", "effectiveMode: guarded is corrected to readonly"), `src/policy.zig` ("clampUnattended: argv can only lower, never raise above the local ceiling"), `src/main.zig` ("schedule: cron trigger loads and appears runnable in list") |
+| Daemon lifecycle (`daemon run/status/stop`) | Medium | ❌ gap | ✅ unclean-stop detection, dead-pid handling | ✅ unattended coercion (see schedule row) | ✅ restart after unclean stop is flagged and recovered | `src/daemon.zig` ("write/read daemon state and pid", "previousRunWasUnclean only flags running state", "pidAlive: current process alive, invalid and unused pids dead") |
+| Local serve (stdio NDJSON) | Medium | ✅ read APIs; ❌ gap: `run` method | ✅ bad JSON, unknown method | Inherits the runtime policy gate (see policy row) | Not applicable (read APIs); `run` recovery is covered by the eval row | `src/main.zig` ("serveLoop: handles read APIs bad JSON and unknown methods as NDJSON") |
+| Sessions, recall & audit | Medium | ✅ | ✅ over-budget fail-fast, secret redaction | Not applicable (single-user local files; owner-only permissions verified) | ✅ compaction recovers over-budget runs | `src/session.zig` ("persist appends JSONL to <dir>/<id>.jsonl and can read back"), `src/agent.zig` ("run: recall can find hidden transcript content", "run: compacts history and continues", "run: redacts known secret values from audit log, trace, and events..."), `src/main.zig` ("AuditSink: audit file is created owner-only") |
+| Config, setup & secrets | High | ✅ | ✅ broad-permission token refused without reading; all sources missing → NoApiKey | Not applicable | ✅ declining overwrite leaves existing config unchanged | `src/secret.zig` ("resolve: file sourcetoo-broad permissions return InsecurePermissions without fallback or reading into memory"), `src/main.zig` ("runSetupCore: generates 0600 config + token file...", "runSetupCore: declining overwrite of an existing config leaves it unchanged"), `src/config.zig` |
+| MCP boundary (`mcp_call`) | High | ✅ | ✅ timeouts, JSON-RPC errors, fail-closed allow-list | ✅ requires policy + configured server + allowed tool | ✅ errors become observations; the loop continues | `src/tools/mcp.zig` ("mcp: stdio fake server formats tools/call result", timeout and fail-closed tests), `src/agent.zig` ("guard: mcp_call requires policy, configured server, and allowed tool"), `playground/scripts/run-mcp-server.sh` |
+| Wasm boundary (`wasm_tool` / `scoot-wasm`) | Medium | ✅ | ✅ escaping paths rejected, stdin bounded | ✅ compute-only allowed, broader policy denied | Not applicable (pure data transform; no state changes) | `src/agent.zig` ("run: wasm_tool executes configured host without bash action", "guard: wasm_tool allows compute package and denies broader policy"), `src/tools/wasm.zig`, `test/wasm-spec/`, `scripts/check-wasm-examples.sh` |
+| Embedding API (`src/root.zig` facade) | Low | ✅ | ✅ public-surface whitelist blocks accidental growth | Not applicable | Not applicable (no state) | `src/api.zig` (lifecycle tests), `src/root.zig` (whitelist test) |
+
+Minimum expectations for the recorded gaps:
+
+- **Daemon happy-path E2E**: one bounded-tick `daemon run` smoke through the public CLI that starts, records state, and stops cleanly.
+- **Serve `run` method**: one scripted-backend NDJSON `run` round-trip that returns a final answer.
+- **Schedule failure recovery (to verify)**: one tick-loop test where a failing job leaves the loop alive and state advancing.
+
 ## Near-Term Work Worth Doing
 
 - Keep backend and run diagnostics actionable: HTTP status, response excerpts, run summaries, transcript/audit paths, and policy-denial counts should remain easy to inspect.

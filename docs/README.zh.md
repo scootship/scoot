@@ -133,6 +133,14 @@ scoot daemon run
 [路线图](ROADMAP.zh.md)（[English](ROADMAP.md)）；贡献指南见
 [AGENT.zh.md](AGENT.zh.md)（[English](../AGENT.md)）。
 
+## 质量与验收
+
+每个一级功能都登记在路线图的[验收矩阵](ROADMAP.zh.md#验收矩阵业务能力覆盖矩阵)
+（[English](ROADMAP.md#acceptance-matrix-capability-coverage-matrix)）中，标明其
+Happy Path E2E、失败路径、策略档与失败恢复的覆盖情况。覆盖底线是硬性规定
+（见 [AGENT.zh.md](AGENT.zh.md#验收矩阵硬性规定)）：新增一级业务功能必须同步
+新增对应 E2E 并登记矩阵行，否则变更视为不完整。
+
 ## 许可证
 
 MIT，见 [LICENSE](../LICENSE)。
