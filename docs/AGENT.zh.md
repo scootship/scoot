@@ -152,14 +152,29 @@ cp book/site-index.html site/index.html
 9. **Wasm 插件只做纯数据变换**：插件运行在纯数据变换沙箱中，唯一通道是 stdin（输入）、stdout/stderr（输出）、argv（配置）以及进程退出码。host 不得暴露文件系统、网络/套接字、数据库、环境变量、时钟或随机数能力；任何此类 import 一律 trap。插件输出必须是 `(stdin, argv)` 的纯函数；若插件需要时间戳、种子或 nonce，由 host 作为输入字节传入——绝不通过环境 syscall 提供。
 10. **文档必须双语同步**：修改项目文档时，英文与中文对应版本必须一起更新；mdBook 的导航、范围、命令和安全规则必须保持一致。
 
+## 验收矩阵（硬性规定）
+
+路线图必须包含一份业务能力覆盖矩阵（Capability Coverage Matrix）作为验收章节：[ROADMAP.zh.md — 验收矩阵](./ROADMAP.zh.md#验收矩阵业务能力覆盖矩阵)（[English](./ROADMAP.md#acceptance-matrix-capability-coverage-matrix)）。完整矩阵只维护在那里；本节只写有约束力的规则。
+
+以下是 MUST 级硬性规定，不得降级为建议：
+
+1. 每个一级功能**必须**至少有一条 Happy Path 的 E2E 验证。
+2. 每个高风险功能**必须**至少覆盖一条失败路径。
+3. 每个涉及权限的功能**必须**至少验证两种角色——在 Scoot 的模型里，至少覆盖 `readonly` 加 `guarded`/`unrestricted` 之一。
+4. 每个会修改系统状态的操作**必须**至少验证一次失败后的恢复或回滚。
+5. 新增一级业务功能**必须**同步新增对应 E2E 并在矩阵登记一行；下线功能必须移除对应行。跳过这一步的变更视为不完整。
+
+矩阵只约束“必须证明什么”，不规定测试框架或目录结构。证据列**必须**引用真实存在的测试名或脚本——绝不编造覆盖；有缺口就如实登记缺口。
+
 ## 新增 / 扩展一个能力的推荐流程
 
 1. 在 `docs/ROADMAP.md` / `docs/ROADMAP.zh.md` 里确认这条能力服务于哪个目标画像 / 方向，是否触碰红线。
 2. 定位落点：扩展既有子系统（如给 `agent.zig` 加一个 `Action`、给某工具加分支）还是新建文件；核心逻辑已基本无 `error.NotImplemented` 桩，多数是「在既有结构上扩展」而非「填空」。
 3. 先写最小可用实现 + 对应 `test` 块；保持函数签名稳定，必要时再扩展。
-4. 防御式编码：先校验输入与模型输出，再执行；外部交互全部加超时。
-5. 如果新增内部模块，从 `src/internal.zig` 导出；只有刻意改变稳定 embedding API 时才导出到 `src/root.zig`。
-6. `zig build && zig build test` 通过后再交付。
+4. 若变更新增或下线一级业务功能，必须同步新增对应 E2E，并更新 [ROADMAP.md](./ROADMAP.md) 与 [ROADMAP.zh.md](./ROADMAP.zh.md) 的验收矩阵（见「验收矩阵（硬性规定）」）。
+5. 防御式编码：先校验输入与模型输出，再执行；外部交互全部加超时。
+6. 如果新增内部模块，从 `src/internal.zig` 导出；只有刻意改变稳定 embedding API 时才导出到 `src/root.zig`。
+7. `zig build && zig build test` 通过后再交付。
 
 ## 风格与提交
 

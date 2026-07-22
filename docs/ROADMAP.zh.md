@@ -157,6 +157,43 @@ Scoot 是一个运行在纯文本环境下的轻量级 AI Agent 守护进程（D
 
 - **密钥零泄露。** 仅设置环境变量或 `~/.scoot/token`（0600）即可让 Scoot 取到 token；若该文件被改成 group/other 可读，Scoot 拒绝启动并给出明确提示；任何日志、审计、错误信息里都搜不到 token 明文。
 
+## 验收矩阵（业务能力覆盖矩阵）
+
+这是路线图的验收章节：逐条登记每个一级能力被验证到什么程度。矩阵只约束“必须证明什么”，绝不规定测试框架、目录结构或实现写法。
+
+> 覆盖底线（硬性规定 —— MUST 级，不得降级为建议）：
+>
+> 1. 每个一级功能至少有一条 Happy Path 的 E2E 验证。
+> 2. 每个高风险功能至少覆盖一条失败路径。
+> 3. 每个涉及权限的功能至少验证两种角色。在 Scoot 的单用户模型里，“角色”即执行策略档：至少覆盖 `readonly` 加 `guarded`/`unrestricted` 之一。
+> 4. 每个会修改系统状态的操作至少验证一次失败后的恢复或回滚。
+> 5. 每次新增一级业务功能，必须同步新增对应 E2E 并在本矩阵登记一行；下线功能时移除对应行。跳过这一步的变更视为不完整。
+
+此处的 “E2E” 指从公共入口驱动能力——脚本化后端驱动的 Agent 闭环、`zig build test` 覆盖的 CLI/REPL/serve 循环辅助入口，或对接真实后端的 playground 套件——而非纯函数单测。证据必须指向真实存在的测试名或脚本；不确定标「待核验」，缺失如实标 `❌ 缺口`。
+
+| 一级功能 | 风险级别 | Happy Path E2E | 失败路径 | 策略角色覆盖 | 失败恢复/回滚 | 证据（测试/脚本） |
+| --- | --- | --- | --- | --- | --- | --- |
+| 单次执行与 ReACT 闭环（`scoot -e`） | 高 | ✅ | ✅ 畸形步骤、动作被拒、max_turns | ✅ `guarded` + `readonly` | ✅ 纠错反馈回灌续推 | `src/agent.zig`（"run: ReACT can use bash before final answer"、"run: file_write to file_read to file_edit flow under guarded mode"、"run: malformed backend step is corrected"、"run: readonly file_write is denied and audited with no observation"、"run: malformed file arguments can be corrected defensively"）；真实后端套件：`playground/scripts/evaluate.sh` |
+| 交互式 REPL | 高 | ✅ | ✅ 会话中后端失败 | ✅ 复用运行时策略门 | ✅ 后端失败后继续对话 | `src/main.zig`（"replLoop: multiple turns skip blank lines exit and continue after backend failure"、"policy check shares the runtime guard (no decision drift)"） |
+| 内建工具与执行沙盒 | 高 | ✅ | ✅ 硬超时、非零退出 | ✅ `readonly` 与 `guarded` 的工具分类 | ✅ 工具错误作为纠错观察回灌 | `src/tools/bash.zig`（"bash: hard timeout force-terminates and returns quickly"）、`src/tools/http.zig`（"request hard timeout returns timed_out for blackhole address without hanging"）、`src/policy.zig`（"evaluateTool:readonly allows only local reads..."）、`src/agent.zig`（"run: invalid grep regex can be corrected defensively"） |
+| 执行策略门 | 高 | ✅ 放行路径 | ✅ 灾难性命令、SSRF、未知输入 fail-closed | ✅ 三档全覆盖 + 特权格 | ✅ 拒绝留痕并回灌 | `src/policy.zig`（模式/特权格/SSRF 测试）、`src/agent.zig`（"run: dangerous command is denied, audited, and fed back"）、`playground/scripts/policy-dry-runs.sh` |
+| LLM 后端集成（`/v1/responses`） | 高 | ✅ 脚本化；真实后端经 playground | ✅ 畸形响应、后端错误、请求超时 | 不适用（自身无权限面） | ✅ 有界 eval 重试 | `src/llm.zig`（"parseCompletion surfaces refusal and rejects malformed without panic"、"Client backend request timeout returns BackendError without hanging"）、`src/main.zig`（"shouldRetryEvalError retries transient backend errors up to the limit"）、`playground/scripts/check-backend.sh` |
+| Skill 机制（发现 + 原生 `skill` 动作） | 中 | ✅ | ✅ 路径/符号链接逃逸被拒、畸形 front matter | ✅ `readonly` 下可激活；skill 脚本走沙盒 | 不适用（只读能力；脚本副作用由工具行覆盖） | `src/skill.zig`（发现/校验测试）、`src/agent.zig`（"skill action reads loaded skill instructions in readonly and denies path escapes"、"skill action denies symlink escape file"） |
+| 调度与无人值守任务 | 高 | ✅ | ✅ 畸形 cron 被拒 | ✅ `guarded`→`readonly` 矫正 + argv 钳制 | 待核验：单个 job 失败必须不拖垮循环 | `src/schedule.zig`（"tick: fires only due jobs and advances state"、"cronValid: malformed expressions are rejected"、"effectiveMode: guarded is corrected to readonly"）、`src/policy.zig`（"clampUnattended: argv can only lower, never raise above the local ceiling"）、`src/main.zig`（"schedule: cron trigger loads and appears runnable in list"） |
+| Daemon 生命周期（`daemon run/status/stop`） | 中 | ❌ 缺口 | ✅ 未干净停止检测、死 pid 处理 | ✅ 无人值守矫正（见调度行） | ✅ 未干净停止后的重启被标记并恢复 | `src/daemon.zig`（"write/read daemon state and pid"、"previousRunWasUnclean only flags running state"、"pidAlive: current process alive, invalid and unused pids dead"） |
+| 本地 serve（stdio NDJSON） | 中 | ✅ 读 API；❌ 缺口：`run` 方法 | ✅ 坏 JSON、未知方法 | 继承运行时策略门（见策略行） | 不适用（读 API）；`run` 的恢复由单次执行行覆盖 | `src/main.zig`（"serveLoop: handles read APIs bad JSON and unknown methods as NDJSON"） |
+| 会话、召回与审计 | 中 | ✅ | ✅ 超预算 fail-fast、密钥脱敏 | 不适用（单用户本地文件；已验证 owner-only 权限） | ✅ 压缩恢复超预算运行 | `src/session.zig`（"persist appends JSONL to <dir>/<id>.jsonl and can read back"）、`src/agent.zig`（"run: recall can find hidden transcript content"、"run: compacts history and continues"、"run: redacts known secret values from audit log, trace, and events..."）、`src/main.zig`（"AuditSink: audit file is created owner-only"） |
+| 配置、setup 与密钥 | 高 | ✅ | ✅ 权限过宽的 token 拒读且不读入内存；来源全缺 → NoApiKey | 不适用 | ✅ 拒绝覆盖时既有配置保持不变 | `src/secret.zig`（"resolve: file sourcetoo-broad permissions return InsecurePermissions without fallback or reading into memory"）、`src/main.zig`（"runSetupCore: generates 0600 config + token file..."、"runSetupCore: declining overwrite of an existing config leaves it unchanged"）、`src/config.zig` |
+| MCP 边界（`mcp_call`） | 高 | ✅ | ✅ 超时、JSON-RPC 错误、allow-list fail-closed | ✅ 需策略 + 已配置 server + 显式 allow | ✅ 错误成为观察，循环继续 | `src/tools/mcp.zig`（"mcp: stdio fake server formats tools/call result" 及超时/fail-closed 测试）、`src/agent.zig`（"guard: mcp_call requires policy, configured server, and allowed tool"）、`playground/scripts/run-mcp-server.sh` |
+| Wasm 边界（`wasm_tool` / `scoot-wasm`） | 中 | ✅ | ✅ 逃逸路径被拒、stdin 有界 | ✅ compute-only 放行，更宽策略拒绝 | 不适用（纯数据变换，无状态修改） | `src/agent.zig`（"run: wasm_tool executes configured host without bash action"、"guard: wasm_tool allows compute package and denies broader policy"）、`src/tools/wasm.zig`、`test/wasm-spec/`、`scripts/check-wasm-examples.sh` |
+| 嵌入 API（`src/root.zig` facade） | 低 | ✅ | ✅ 公开表面白名单阻止意外扩张 | 不适用 | 不适用（无状态） | `src/api.zig`（生命周期测试）、`src/root.zig`（白名单测试） |
+
+已登记缺口的最低期望：
+
+- **Daemon Happy Path E2E**：经公共 CLI 跑一次有界 tick 的 `daemon run` 冒烟——启动、写入状态、干净停止。
+- **serve `run` 方法**：一次脚本化后端驱动的 NDJSON `run` 往返，返回最终答案。
+- **调度失败恢复（待核验）**：一个 tick 循环测试，验证单个 job 失败后循环仍存活、状态继续推进。
+
 ## 近期值得做的工作
 
 - 保持后端与运行诊断的可操作性：HTTP 状态码、响应摘录、运行小结、transcript/审计路径、策略拒绝计数都应便于查看。

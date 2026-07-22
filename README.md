@@ -142,6 +142,16 @@ Chinese chapters live under [`book/zh/src/`](book/zh/src/). Project shape and
 intent are in the [Roadmap](docs/ROADMAP.md) ([中文](docs/ROADMAP.zh.md)); contributor
 guidance is in [AGENT.md](AGENT.md) ([中文](docs/AGENT.zh.md)).
 
+## Quality & acceptance
+
+Every top-level capability is registered in the roadmap's
+[Acceptance Matrix](docs/ROADMAP.md#acceptance-matrix-capability-coverage-matrix)
+([中文](docs/ROADMAP.zh.md#验收矩阵业务能力覆盖矩阵)) with its happy-path E2E,
+failure-path, policy-mode, and recovery coverage. The coverage floor is a hard
+rule (see [AGENT.md](AGENT.md#acceptance-matrix-hard-rules)): a new top-level
+capability must ship with a matching E2E and a matrix row, or the change is
+incomplete.
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
