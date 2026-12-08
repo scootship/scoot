@@ -14,6 +14,10 @@ pub const Paths = struct {
     config_toml_file: []const u8,
     /// Default token file: <home>/token, requiring 0600.
     token_file: []const u8,
+    /// Encrypted local secret vault: <home>/vault.enc (0600).
+    vault_file: []const u8 = "",
+    /// Machine-local vault key: <home>/vault.key (0600, used when SCOOT_VAULT_PASSPHRASE is unset).
+    vault_key_file: []const u8 = "",
     /// User-level skill directory: <home>/skills.
     skills_dir: []const u8,
     /// Cross-agent user skill directory: $HOME/.agents/skills, independent of
@@ -51,6 +55,8 @@ pub const Paths = struct {
             .config_file = try std.fs.path.join(arena, &.{ home, "config.json" }),
             .config_toml_file = try std.fs.path.join(arena, &.{ home, "config.toml" }),
             .token_file = try std.fs.path.join(arena, &.{ home, "token" }),
+            .vault_file = try std.fs.path.join(arena, &.{ home, "vault.enc" }),
+            .vault_key_file = try std.fs.path.join(arena, &.{ home, "vault.key" }),
             .skills_dir = try std.fs.path.join(arena, &.{ home, "skills" }),
             .logs_dir = try std.fs.path.join(arena, &.{ home, "logs" }),
             .state_dir = state_dir,

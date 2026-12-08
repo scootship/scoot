@@ -1,15 +1,21 @@
 ZIG ?= zig
-OPTIMIZE ?= ReleaseSafe
+OPTIMIZE ?= ReleaseSmall
 PREFIX ?= $(HOME)/.local
 BINDIR ?= $(PREFIX)/bin
 BINARY ?= scoot
 
-.PHONY: all build test fmt fmt-check ci hooks install uninstall clean
+.PHONY: all build static test eval fmt fmt-check ci hooks install uninstall clean
 
 all: build
 
 build:
 	$(ZIG) build -Doptimize=$(OPTIMIZE)
+
+static:
+	$(ZIG) build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl
+
+eval: build
+	python3 eval/run.py
 
 test:
 	$(ZIG) build test

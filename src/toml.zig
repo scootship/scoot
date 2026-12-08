@@ -679,12 +679,12 @@ test "toml: negative exponent float is valid(issue #43)" {
 test "toml: deep nesting returns InvalidToml without stack overflow(issue #44)" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
-    const open_arrays = "[" ** 5000;
-    const src_arr = try std.fmt.allocPrint(arena.allocator(), "a = {s}", .{open_arrays});
+    const open_arrays: [5000]u8 = @splat('[');
+    const src_arr = try std.fmt.allocPrint(arena.allocator(), "a = {s}", .{&open_arrays});
     try std.testing.expectError(error.InvalidToml, parse(arena.allocator(), src_arr));
-    // Inline tables behave the same.
-    const tbl = "x={" ** 5000;
-    const src_tbl = try std.fmt.allocPrint(arena.allocator(), "a = {s}", .{tbl});
+    var tbl_buf: std.ArrayList(u8) = .empty;
+    for (0..5000) |_| try tbl_buf.appendSlice(arena.allocator(), "x={");
+    const src_tbl = try std.fmt.allocPrint(arena.allocator(), "a = {s}", .{tbl_buf.items});
     try std.testing.expectError(error.InvalidToml, parse(arena.allocator(), src_tbl));
     // Legal shallow nesting still works.
     const ok = try parse(arena.allocator(), "a = [[1, 2], [3, 4]]");

@@ -582,7 +582,8 @@ test "invalid pattern returns error instead of panic" {
     try std.testing.expectError(error.InvalidPattern, Regex.compile(a, "*abc"));
     try std.testing.expectError(error.InvalidPattern, Regex.compile(a, "[abc"));
     try std.testing.expectError(error.InvalidPattern, Regex.compile(a, "a\\"));
-    try std.testing.expectError(error.PatternTooLong, Regex.compile(a, "a" ** (max_pattern_len + 1)));
+    const long_pat: [max_pattern_len + 1]u8 = @splat('a');
+    try std.testing.expectError(error.PatternTooLong, Regex.compile(a, &long_pat));
 }
 
 test "Matcher supports repeated matches" {

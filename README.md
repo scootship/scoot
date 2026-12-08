@@ -2,155 +2,83 @@
 
 [English](README.md) | [中文](docs/README.zh.md)
 
-<p align="center">
-  <img src="docs/assets/scoot-infographic.png" alt="Scoot - local-first AI agent daemon and CLI in pure Zig" width="100%">
-</p>
+**A fast, <1 MB pure-static local AI agent CLI & TUI written in Zig.**
 
-**Scoot is a small, safe AI agent that lives in your terminal.**
+No Node, no Python, no runtime dependencies — copy a single static binary to your laptop, VPS, NAS, or container and work directly with any OpenAI-compatible backend (omlx, Ollama, vLLM, OpenAI, DeepSeek, OpenRouter).
 
-You give it a goal. It thinks in steps, runs local tools to make progress, and
-writes down everything it did. No app to install, no cloud account, no state
-leaving your machine — just one binary and a model backend you choose.
+## Highlights
 
-```sh
-scoot -e "find every TODO in this repo and summarize them by file"
-```
+- **<1 MB Pure-Static Binary**: stripped `ReleaseSmall` compiles to ~880 KB on macOS arm64, ~925 KB pure-static on Linux `x86_64-linux-musl`, and ~833 KB pure-static on Linux `aarch64-linux-musl`.
+- **Built-in Raw-Mode TUI** (`scoot` / `scoot tui`): zero-dependency POSIX `termios` full-screen interface with live SSE streaming (including `reasoning_content`), live header token/speed counters, scrollable CJK-aware viewport, inline `[y]/[a]/[n]` tool confirmation, and `/help`, `/clear`, `/model`, `/mode`, `/mcp`, `/vault`, `/usage`, `/skills`, `/sessions`, `/resume`, `/exit`.
+- **Ergonomic Unix CLI**:
+  - Direct prompt: `scoot "summarize this repo"`
+  - Pipe stdin: `git diff | scoot "write a commit message"`
+  - Session resume: `scoot -c "continue from there"` or `scoot --resume <id>`
+  - Auto-approve mode: `scoot -y "run zig build test and fix failures"`
+- **Native OpenAI Chat Completions + Tool Calling + SSE Streaming** (`/v1/chat/completions`), supporting multi-tool turns and reasoning models.
+- **Persistent MCP Client**: connects once per session (reuses stdio processes and Streamable HTTP `Mcp-Session-Id`), discovers tools via `tools/list`, and exposes them natively as `mcp__<server>__<tool>` with full JSON schemas. Inspect live servers with `scoot mcp`.
+- **Encrypted Secret Vault**: stores API keys and tokens in `~/.scoot/vault.enc` (`XChaCha20-Poly1305` AEAD; machine-local `0600` keyfile by default, or PBKDF2-HMAC-SHA256 when `SCOOT_VAULT_PASSPHRASE` is set). Create secrets via hidden TTY input (`scoot vault set <name>`), stdin pipe, or TUI masked editor (`/vault set <name>`), and reference them by name (`vault:<name>` / `value_vault`) in `config.toml`, MCP servers, and `http_request` headers/URLs/body.
+- **Pragmatic Built-in Tools**: `bash`, `file_read` (1-based line numbers), `file_write` (auto `mkdir -p`), `file_edit`, `grep` (recursive directory & file search), `glob`, `outline`, `http_request`, `skill` (`~/.agents/skills` & `.agents/skills` enabled by default), and `recall`.
 
-## What makes Scoot different
-
-Most coding agents are large applications that trust the model and reach for the
-cloud. Scoot is the opposite by design.
-
-- **One tiny binary, no runtime.** Written in pure [Zig](https://ziglang.org), it
-  ships as a single self-contained executable. Copy it to a laptop, a NAS, an
-  edge device, or a container and it just runs. ([why Zig](book/en/src/design-philosophy.md))
-- **Safe by default.** Scoot never executes raw model output. Every step is
-  validated, and every tool call passes through a [policy gate](book/en/src/policy.md)
-  that can block dangerous commands or refuse writes and network access entirely.
-- **Fully auditable.** Every thought, tool call, observation, and decision is
-  saved as plain JSONL. You can replay exactly what the agent did, after the fact.
-- **Local-first.** Config, sessions, skills, and logs all live under `~/.scoot`.
-  Nothing syncs anywhere you didn't ask it to.
-- **Bring your own model.** Any OpenAI-compatible backend works — local
-  (Ollama, vLLM) or hosted (OpenAI). No provider lock-in.
-- **Extend without rebuilding.** Drop a folder with a `SKILL.md` into your skills
-  directory and the agent can discover and use it. ([skills](book/en/src/skills.md))
-
-## How it works
-
-Scoot runs a [ReACT](book/en/src/agent.md) loop. Each turn, the model returns one
-structured step, Scoot checks it, runs it, and feeds the result back:
-
-```mermaid
-flowchart TD
-    A[Your goal] --> B[Model proposes one step]
-    B --> C{Valid and allowed?}
-    C -- no --> B
-    C -- yes --> D[Run the tool]
-    D --> E[Record the result to the audit log]
-    E --> F{Done?}
-    F -- no --> B
-    F -- yes --> G[Final answer]
-```
-
-The model can only ask for a fixed set of built-in actions — read and edit files,
-search code, run bounded shell commands, make a single HTTP request, call a
-skill, and a few more. It can never invent a capability that bypasses the gate.
-See [Built-in Tools](book/en/src/tools.md) for the full list.
-
-## Quick start
-
-**1. Install.** One line installs the latest release for your platform:
+## Quick Start
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/scootship/scoot/main/install.sh | sh
+# Build (Zig 0.17+)
+zig build -Doptimize=ReleaseSmall
+
+# Pure-static Linux x86_64 binary (<1 MB)
+zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl
+
+# Generate default ~/.scoot/config.toml
+./zig-out/bin/scoot setup
+
+# Launch full-screen TUI
+./zig-out/bin/scoot
+
+# One-shot, pipe, and resume
+./zig-out/bin/scoot "find all TODOs in src/"
+git diff | ./zig-out/bin/scoot "review these changes"
+./zig-out/bin/scoot -c "turn that into a commit message"
 ```
 
-On macOS you can use Homebrew instead:
+## Vault Usage
 
 ```sh
-brew install scootship/tap/scoot
+# Create secrets (hidden TTY input or pipe)
+scoot vault set openai_key
+printf '%s' "$GITHUB_TOKEN" | scoot vault set github_token
+
+# Manage secrets
+scoot vault list
+scoot vault get openai_key
+scoot vault rm github_token
 ```
 
-Prefer Docker, apt (scoot, scoot-wasm, and scoot-edge are all published
-there), or compiling a smaller build from source? See [Installation](book/en/src/installation.md).
+Reference secrets by name in `~/.scoot/config.toml` (see [config.example.toml](config.example.toml)):
 
-**2. Configure.** The wizard creates `~/.scoot` and writes your config:
+```toml
+[backend]
+api_key = "vault:openai_key"       # or api_key_vault = "openai_key"
+
+[[mcp.servers]]
+name = "github"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = [{ name = "GITHUB_PERSONAL_ACCESS_TOKEN", value_vault = "github_token" }]
+```
+
+## Testing & Automated Evaluation
 
 ```sh
-scoot setup
+# Zig unit tests
+zig build test
+
+# Full hermetic E2E evaluation (size gate + live LLM + MCP + Vault + PTY TUI)
+make eval
 ```
 
-It asks for your model backend and where to find the API token. Every config key
-is documented in [Configuration](book/en/src/configuration.md).
-
-**3. Run a goal.**
-
-```sh
-scoot -e "summarize this repository"   # one shot, prints the answer
-scoot                                  # interactive REPL
-```
-
-Add `--trace` to watch the agent think and act in real time.
-
-## Staying safe
-
-Scoot has three policy modes. Pick the one that matches how much you trust the
-task:
-
-| Mode | Use it for | What it does |
-| --- | --- | --- |
-| `guarded` *(default)* | Everyday interactive work | Allows normal work, blocks catastrophic commands |
-| `readonly` | Untrusted or unattended jobs | No writes, no shell, no network — reads only |
-| `unrestricted` | Tasks you fully trust | No limits, still fully audited |
-
-`guarded` is a convenience tripwire, not a sandbox. For unattended jobs Scoot
-automatically drops to `readonly` — scheduled/daemon jobs coerce their `mode`, and
-a one-shot `scoot --unattended -e "<goal>"` clamps in-child to the local
-`edge.max_job_policy` ceiling (default `readonly`) so the command line can only
-lower policy, never raise it. Pair it with OS-level isolation when you need strong
-containment. Full threat model: [Execution Policy & Security](book/en/src/policy.md).
-
-## Run it unattended
-
-Scoot can also run on a schedule as a foreground daemon — handy for periodic
-read-only checks, reports, or probes that a supervisor like `systemd` keeps
-alive:
-
-```sh
-scoot daemon run
-```
-
-Scheduling, triggers (`every`, `at`, `cron`), and daemon lifecycle are covered in
-[Scheduling & Daemon](book/en/src/scheduling.md).
-
-## Documentation
-
-The full, bilingual user guide is the mdBook under [`book/`](book/):
-
-- [Installation](book/en/src/installation.md) — build, install, Docker, backends
-- [Design Philosophy](book/en/src/design-philosophy.md) — goals, non-goals, boundaries
-- [CLI Reference](book/en/src/cli.md) — every command and flag
-- [Built-in Tools](book/en/src/tools.md) — the agent's action set
-- [Execution Policy & Security](book/en/src/policy.md) — modes and threat model
-- [Skills](book/en/src/skills.md) — authoring and using skills
-- [Scheduling & Daemon](book/en/src/scheduling.md) — unattended jobs
-- [Sessions & Audit](book/en/src/sessions.md) — local state formats
-- [Embedding API](book/en/src/embed-api.md) — the stable Zig package surface
-
-Chinese chapters live under [`book/zh/src/`](book/zh/src/). Project shape and
-intent are in the [Roadmap](docs/ROADMAP.md) ([中文](docs/ROADMAP.zh.md)); contributor
-guidance is in [AGENT.md](AGENT.md) ([中文](docs/AGENT.zh.md)).
-
-## Quality & acceptance
-
-Every top-level capability is registered in the roadmap's
-[Acceptance Matrix](docs/ROADMAP.md#acceptance-matrix-capability-coverage-matrix)
-([中文](docs/ROADMAP.zh.md#验收矩阵业务能力覆盖矩阵)) with its happy-path E2E,
-failure-path, policy-mode, and recovery coverage. The coverage floor is a hard
-rule (see [AGENT.md](AGENT.md#acceptance-matrix-hard-rules)): a new top-level
-capability must ship with a matching E2E and a matrix row, or the change is
-incomplete.
+See [eval/README.md](eval/README.md) for eval options and [AGENT.md](AGENT.md) for codebase architecture.
 
 ## License
 

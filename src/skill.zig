@@ -341,17 +341,12 @@ pub const Registry = struct {
         const w = &aw.writer;
         try w.writeAll(
             \\## Available Skills
-            \\The following skills are loaded for specialized tasks. Each skill directory contains SKILL.md with full instructions.
-            \\Only when a skill is relevant, use action="skill" to read its instructions first: action_input={"name":"skill name"} (defaults to SKILL.md).
-            \\Read other resources with {"name":"skill name","path":"references/xxx"}. Do not read irrelevant skills.
-            \\Scripts or commands requested by skills still go through the normal tool sandbox, policy gate, and hard timeout.
-            \\
+            \\When a task matches one of these skills, call the `skill` tool with `{"name":"<skill name>"}` to read its SKILL.md instructions first.
             \\
         );
         for (self.skills.items) |s| {
-            try w.print("- {s}: {s}\n  Read instructions: action=\"skill\", action_input={{\"name\":\"{s}\"}} (dir: {s})\n", .{ s.name, s.description, s.name, s.dir });
+            try w.print("- {s}: {s}\n", .{ s.name, s.description });
         }
-        try w.writeAll("\nUnlisted skills do not exist; do not invent them.\n");
         return aw.written();
     }
 
@@ -480,8 +475,8 @@ test "Registry: discover scans directories,parses,deduplicated,renders manifest"
     try std.testing.expect(std.mem.indexOf(u8, text, "alpha") != null);
     try std.testing.expect(std.mem.indexOf(u8, text, "first skill") != null);
     // The manifest guides the model to native `skill`, not bash cat, by name.
-    try std.testing.expect(std.mem.indexOf(u8, text, "action=\"skill\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, text, "{\"name\":\"alpha\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "`skill` tool") != null);
+    try std.testing.expect(std.mem.indexOf(u8, text, "- alpha:") != null);
 }
 
 test "Registry: missing paths are skipped silently and manifest is empty" {

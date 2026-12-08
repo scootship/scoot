@@ -12,9 +12,28 @@ tag into the published GitHub release notes (see
 `Unreleased` section at the top and move its entries under a new `## [X.Y.Z]`
 heading when cutting a release.
 
-中文版本见 [docs/CHANGELOG.zh.md](docs/CHANGELOG.zh.md)。
-
 ## [Unreleased]
+
+## [0.10.0] - 2026-12-08
+
+### Added
+
+- **Pure-Zig Raw-Mode TUI (`scoot` / `scoot tui`)**: full-screen alternate-buffer terminal UI with live SSE streaming (`reasoning_content` + `content`), live header token/speed counters, CJK-aware wrapping & scrolling, inline `[y]/[a]/[n]` tool confirmation, and `/help`, `/clear`, `/model`, `/mode`, `/mcp`, `/vault`, `/usage`, `/skills`, `/sessions`, `/resume`, `/exit`.
+- **Encrypted Secret Vault (`scoot vault`)**: local `XChaCha20-Poly1305` AEAD vault (`~/.scoot/vault.enc`) with default `0600` keyfile or `SCOOT_VAULT_PASSPHRASE` PBKDF2-HMAC-SHA256 mode, hidden-echo TTY / pipe / TUI masked creation, `vault:<name>` & `value_vault` resolution in config, MCP servers, and `http_request`, plus automatic audit redaction.
+- **Real Token Usage Tracking (`--usage`, `--trace`, TUI `/usage`)**: sends `stream_options.include_usage=true`, parses prompt/completion/total/cached/reasoning tokens and generation speed (`tok/s`), accumulates session totals, and records usage to `audit.jsonl`.
+- **Persistent MCP Client (`McpManager` + `scoot mcp`)**: keeps stdio child processes alive and reuses Streamable HTTP `Mcp-Session-Id`, discovers tools via `tools/list`, exposes them natively as `mcp__<server>__<tool>` with full JSON schemas, and makes `allowed_tools` optional.
+- **Unix CLI ergonomics**: direct positional prompts (`scoot "..."`), stdin piping (`git diff | scoot "..."`), `-c`/`--continue` & `--resume <id>`, `-y`/`--yolo`, recursive directory `grep`, auto-`mkdir` `file_write`, and 1-based line numbers in `file_read`.
+- **Hermetic E2E Eval Suite (`eval/run.py` / `make eval`)**: 11 isolated end-to-end cases including the `<= 1 MiB` pure-static Linux binary size gate.
+
+### Changed
+
+- Upgraded toolchain and build graph to **Zig 0.17.0** (auto-stripped `ReleaseSmall`, pure-static `*-linux-musl` binaries under 1 MiB).
+- Replaced Responses-only double-escaped JSON ReACT with **OpenAI Chat Completions (`/v1/chat/completions`)**, native multi-tool calling, and real SSE streaming.
+- Relaxed overly restrictive defaults: removed filename-substring blocking on `secret`/`token` source files, scoped `bash` env scrubbing strictly to `backend.api_key_env`, enabled `~/.agents/skills` and `.agents/skills` discovery by default, and disabled localhost HTTP blocking by default.
+
+### Removed
+
+- Removed unused Wasm VM & toolchain (`scoot-wasm`, `wasm_engine.zig`, `test/wasm-spec/`, `examples/wasm-*`), `scoot-edge`, Wasm policy/audit hooks, legacy `playground/`, generated `site/`, `book/`, and obsolete historical docs/reports.
 
 ## [0.9.2] - 2026-07-08
 
@@ -482,7 +501,8 @@ First feature release since `v0.0.2` (which only carried release-workflow plumbi
 
 - Polished homepage/license metadata, infographic, bilingual user guide (#6, #19, #36)
 
-[Unreleased]: https://github.com/scootship/scoot/compare/v0.9.2...HEAD
+[Unreleased]: https://github.com/scootship/scoot/compare/v0.10.0...HEAD
+[0.10.0]: https://github.com/scootship/scoot/compare/v0.9.2...v0.10.0
 [0.9.2]: https://github.com/scootship/scoot/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/scootship/scoot/compare/v0.9.0...v0.9.1
 [0.9.0]: https://github.com/scootship/scoot/compare/v0.8.0...v0.9.0

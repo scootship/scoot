@@ -132,7 +132,7 @@ pub fn previousRunWasUnclean(state: ?State) bool {
 /// to avoid `kill` process-group semantics.
 pub fn pidAlive(pid: i64) bool {
     if (pid <= 0) return false;
-    const sig0: std.posix.SIG = @enumFromInt(0);
+    const sig0: std.posix.SIG = @fromBackingInt(@intCast(0));
     std.posix.kill(@intCast(pid), sig0) catch |err| switch (err) {
         error.PermissionDenied => return true,
         else => return false,
