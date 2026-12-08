@@ -8,7 +8,7 @@ RUN apk add --no-cache curl xz ca-certificates
 
 # Define the build architecture and download the corresponding Zig compiler
 ARG BUILDARCH
-ARG ZIG_VERSION=0.16.0
+ARG ZIG_VERSION=0.17.0
 RUN set -eu; \
     case "$BUILDARCH" in \
       amd64) ZIG_ARCH="x86_64" ;; \
@@ -35,7 +35,7 @@ RUN set -eu; \
       armv7) target="arm-linux-musleabihf"; cpu="cortex_a7" ;; \
       *) echo "unsupported Docker target platform: ${TARGETARCH}${TARGETVARIANT:-}" >&2; exit 1 ;; \
     esac; \
-    set -- -Doptimize=ReleaseSafe "-Dtarget=${target}"; \
+    set -- -Doptimize=ReleaseSmall "-Dtarget=${target}"; \
     if [ -n "$cpu" ]; then set -- "$@" "-Dcpu=${cpu}"; fi; \
     if [ -n "$VERSION" ]; then set -- "$@" "-Dversion=${VERSION}"; fi; \
     zig build "$@"

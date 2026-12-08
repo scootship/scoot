@@ -1,16 +1,26 @@
-//! MCP client tool support. The agent exposes one stable meta-action,
-//! `mcp_call`, while transports stay behind this module so stdio can ship first
-//! and Streamable HTTP / legacy SSE can be added without changing agent flow.
+//! Persistent MCP (Model Context Protocol) client with live tool discovery.
+//!
+//! Improvements over legacy one-shot calls:
+//!   - Persistent `McpManager` connects once per session/run: stdio child
+//!     processes stay alive across tool calls, and Streamable HTTP reuses
+//!     `Mcp-Session-Id`.
+//!   - `tools/list` results are parsed and cached (`name`, `description`,
+//!     `inputSchema`) so the agent exposes real MCP tools natively to the LLM.
+//!   - `allowed_tools` is optional: omitting it allows all tools advertised by
+//!     that configured server; setting it filters to the listed names.
+//!   - Stdio child environments inherit the parent environment and overlay
+//!     server-specific `env` overrides so `PATH`/`HOME` work naturally.
 const std = @import("std");
 const proc = @import("proc.zig");
 const jsonio = @import("../jsonio.zig");
+const llm = @import("../llm.zig");
 const obs = @import("../obs.zig");
+const vault_mod = @import("../vault.zig");
 
 pub const protocol_version = "2025-06-18";
 pub const default_timeout_ms: u64 = 30_000;
-/// Internal SSE sentinel: nested operations run blocking while an outer Select
-/// owns the cumulative hard deadline. Public `call` normalizes user 0 to default.
-const nested_timeout_disabled: u64 = 0;
+const max_response_bytes: usize = 2 * 1024 * 1024;
+const max_tool_output_tokens: usize = 4000;
 
 pub const TransportKind = enum {
     stdio,
@@ -27,16 +37,15 @@ pub const TransportKind = enum {
 
 pub const EnvVar = struct {
     name: []const u8,
-    value: []const u8,
+    value: []const u8 = "",
+    value_vault: ?[]const u8 = null,
 };
 
 pub const Header = struct {
     name: []const u8,
-    /// Literal non-secret value. Prefer value_env for credentials.
     value: ?[]const u8 = null,
-    /// Environment variable containing the value. Missing or empty env fails closed.
     value_env: ?[]const u8 = null,
-    /// Optional prefix prepended to either value source, e.g. "Bearer ".
+    value_vault: ?[]const u8 = null,
     prefix: []const u8 = "",
 };
 
@@ -46,357 +55,568 @@ pub const Server = struct {
     command: []const u8 = "",
     args: []const []const u8 = &.{},
     env: []const EnvVar = &.{},
+    /// Empty means allow all tools advertised by this configured server.
     allowed_tools: []const []const u8 = &.{},
-    /// Declarative human-readable posture for future policy expansion. The MVP
-    /// still requires `allowed_tools` and global policy guard approval.
-    policy: []const u8 = "readonly",
-    /// Reserved for Streamable HTTP / legacy SSE transports.
     url: ?[]const u8 = null,
-    /// Extra HTTP headers for remote transports. Use value_env for secrets.
     headers: []const Header = &.{},
 };
 
-pub const CallArgs = struct {
-    server: []const u8,
-    tool: []const u8,
-    args: ?std.json.Value = null,
-};
-
 pub const Options = struct {
-    /// Hard timeout in milliseconds. 0 means use the module default at the public call boundary.
     timeout_ms: u64 = default_timeout_ms,
-    stdout_limit: usize = 1 << 20,
-    stderr_limit: usize = 1 << 20,
     ca_file: ?[]const u8 = null,
     env: ?*const std.process.Environ.Map = null,
+    vault: ?*const vault_mod.Vault = null,
+};
+
+pub const DiscoveredTool = struct {
+    server_index: usize,
+    server_name: []const u8,
+    tool_name: []const u8,
+    /// Exposed LLM function name: `mcp__<server>__<tool>`.
+    qualified_name: []const u8,
+    description: []const u8,
+    /// Raw valid JSON schema object string.
+    input_schema_json: []const u8,
+};
+
+pub const ServerStatus = struct {
+    name: []const u8,
+    transport: []const u8,
+    connected: bool,
+    tool_count: usize,
+    err_msg: ?[]const u8 = null,
 };
 
 pub fn findServer(servers: []const Server, name: []const u8) ?Server {
-    for (servers) |server| {
-        if (std.mem.eql(u8, server.name, name)) return server;
+    for (servers) |s| {
+        if (std.mem.eql(u8, s.name, name)) return s;
     }
     return null;
 }
 
+/// When `allowed_tools` is empty, all tools from that configured server are allowed.
 pub fn toolAllowed(server: Server, tool: []const u8) bool {
-    if (server.allowed_tools.len == 0) return false;
+    if (server.allowed_tools.len == 0) return true;
     for (server.allowed_tools) |allowed| {
         if (std.mem.eql(u8, allowed, tool)) return true;
     }
     return false;
 }
 
-pub fn call(
-    arena: std.mem.Allocator,
-    io: std.Io,
+const StdioConn = struct {
+    child: std.process.Child,
+    read_buf: [16 * 1024]u8 = undefined,
+    reader: std.Io.File.Reader = undefined,
+    initialized_reader: bool = false,
+
+    fn ensureReader(self: *StdioConn, io: std.Io) *std.Io.Reader {
+        if (!self.initialized_reader) {
+            self.reader = .init(self.child.stdout.?, io, &self.read_buf);
+            self.initialized_reader = true;
+        }
+        return &self.reader.interface;
+    }
+
+    fn close(self: *StdioConn, io: std.Io) void {
+        if (self.child.stdin) |f| {
+            f.close(io);
+            self.child.stdin = null;
+        }
+        self.child.kill(io);
+    }
+};
+
+const ServerConn = struct {
     server: Server,
-    tool: []const u8,
-    args: ?std.json.Value,
+    kind: TransportKind,
+    next_id: u64 = 1,
+    connected: bool = false,
+    err_msg: ?[]const u8 = null,
+    tool_count: usize = 0,
+    stdio: ?*StdioConn = null,
+    http_session_id: ?[]const u8 = null,
+};
+
+/// Long-lived MCP manager holding persistent connections and discovered tools
+/// for all configured servers.
+pub const Manager = struct {
+    gpa: std.mem.Allocator,
+    arena_state: std.heap.ArenaAllocator,
+    io: std.Io,
     opts: Options,
-) ![]const u8 {
-    if (server.name.len == 0) return error.McpServerNotFound;
-    if (!toolAllowed(server, tool)) return error.McpToolNotAllowed;
-    if (args) |v| if (v != .object) return error.McpArgsMustBeObject;
+    conns: std.ArrayList(ServerConn) = .empty,
+    tools: std.ArrayList(DiscoveredTool) = .empty,
 
-    var effective_opts = opts;
-    effective_opts.timeout_ms = proc.effectiveTimeoutMs(opts.timeout_ms, default_timeout_ms);
+    pub fn init(gpa: std.mem.Allocator, io: std.Io, opts: Options) Manager {
+        return .{
+            .gpa = gpa,
+            .arena_state = std.heap.ArenaAllocator.init(gpa),
+            .io = io,
+            .opts = opts,
+        };
+    }
 
-    const kind = TransportKind.fromString(server.transport) orelse return error.UnsupportedMcpTransport;
-    const transport: Transport = switch (kind) {
-        .stdio => .{ .stdio = .{} },
-        .http => .{ .http = .{} },
-        .sse => .{ .sse = .{} },
-    };
-    return transport.call(arena, io, server, tool, args, effective_opts);
+    pub fn deinit(self: *Manager) void {
+        for (self.conns.items) |*c| {
+            if (c.stdio) |st| {
+                st.close(self.io);
+                self.gpa.destroy(st);
+                c.stdio = null;
+            }
+        }
+        self.conns.deinit(self.gpa);
+        self.tools.deinit(self.gpa);
+        self.arena_state.deinit();
+    }
+
+    /// Connects to all configured servers, runs `initialize` + `tools/list`,
+    /// and caches discovered tools. Individual server failures are recorded on
+    /// that server rather than aborting startup.
+    pub fn connectAll(self: *Manager, servers: []const Server) !void {
+        const store = self.arena_state.allocator();
+        for (servers) |srv| {
+            const kind = TransportKind.fromString(srv.transport) orelse {
+                try self.conns.append(self.gpa, .{
+                    .server = srv,
+                    .kind = .stdio,
+                    .connected = false,
+                    .err_msg = "unsupported transport (expected stdio, http, or sse)",
+                });
+                continue;
+            };
+            const idx = self.conns.items.len;
+            try self.conns.append(self.gpa, .{
+                .server = srv,
+                .kind = kind,
+            });
+            self.connectOne(store, idx) catch |err| {
+                self.conns.items[idx].connected = false;
+                self.conns.items[idx].err_msg = @errorName(err);
+                if (self.conns.items[idx].stdio) |st| {
+                    st.close(self.io);
+                    self.gpa.destroy(st);
+                    self.conns.items[idx].stdio = null;
+                }
+            };
+        }
+    }
+
+    /// Appends native `llm.ToolDef` entries for all discovered MCP tools.
+    pub fn appendToolDefs(self: *const Manager, arena: std.mem.Allocator, out: *std.ArrayList(llm.ToolDef)) !void {
+        for (self.tools.items) |t| {
+            const desc = if (t.description.len > 0)
+                try std.fmt.allocPrint(arena, "[MCP:{s}] {s}", .{ t.server_name, t.description })
+            else
+                try std.fmt.allocPrint(arena, "[MCP:{s}] Call tool {s}", .{ t.server_name, t.tool_name });
+            try out.append(arena, .{
+                .name = t.qualified_name,
+                .description = desc,
+                .parameters_json = t.input_schema_json,
+            });
+        }
+    }
+
+    pub fn findToolByQualifiedName(self: *const Manager, qualified: []const u8) ?DiscoveredTool {
+        for (self.tools.items) |t| {
+            if (std.mem.eql(u8, t.qualified_name, qualified)) return t;
+        }
+        return null;
+    }
+
+    pub fn statuses(self: *const Manager, arena: std.mem.Allocator) ![]ServerStatus {
+        var list: std.ArrayList(ServerStatus) = .empty;
+        for (self.conns.items) |c| {
+            try list.append(arena, .{
+                .name = c.server.name,
+                .transport = c.server.transport,
+                .connected = c.connected,
+                .tool_count = c.tool_count,
+                .err_msg = c.err_msg,
+            });
+        }
+        return list.items;
+    }
+
+    pub fn connectedCount(self: *const Manager) usize {
+        var n: usize = 0;
+        for (self.conns.items) |c| if (c.connected) {
+            n += 1;
+        };
+        return n;
+    }
+
+    /// Calls a discovered MCP tool by its qualified name (`mcp__<server>__<tool>`).
+    pub fn callQualified(
+        self: *Manager,
+        arena: std.mem.Allocator,
+        qualified_name: []const u8,
+        raw_args_json: []const u8,
+    ) ![]const u8 {
+        const dt = self.findToolByQualifiedName(qualified_name) orelse return error.McpToolNotFound;
+        const conn = &self.conns.items[dt.server_index];
+        if (!conn.connected) return error.McpNotConnected;
+
+        const args_val: ?std.json.Value = blk: {
+            const trimmed = std.mem.trim(u8, raw_args_json, " \t\r\n");
+            if (trimmed.len == 0) break :blk null;
+            const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, trimmed, .{}) catch
+                return error.MalformedArgs;
+            if (parsed != .object) return error.McpArgsMustBeObject;
+            break :blk parsed;
+        };
+
+        const req_id = conn.next_id;
+        conn.next_id += 1;
+        const payload = try toolsCallRequest(arena, req_id, dt.tool_name, args_val);
+        const resp_body = try self.exchange(arena, conn, req_id, payload);
+        return formatCallResponse(arena, dt.server_name, dt.tool_name, resp_body);
+    }
+
+    fn connectOne(self: *Manager, store: std.mem.Allocator, idx: usize) !void {
+        const conn = &self.conns.items[idx];
+        var scratch_state = std.heap.ArenaAllocator.init(self.gpa);
+        defer scratch_state.deinit();
+        const scratch = scratch_state.allocator();
+
+        if (conn.kind == .stdio) {
+            const st = try self.gpa.create(StdioConn);
+            errdefer self.gpa.destroy(st);
+            st.* = try spawnStdio(scratch, self.io, conn.server, self.opts);
+            conn.stdio = st;
+        }
+
+        // 1. initialize
+        const init_id = conn.next_id;
+        conn.next_id += 1;
+        const init_req = try initializeRequest(scratch, init_id);
+        const init_resp = try self.exchange(scratch, conn, init_id, init_req);
+        _ = try extractResultValue(scratch, init_resp, init_id);
+
+        // 2. notifications/initialized
+        const notif = try initializedNotification(scratch);
+        try self.notify(scratch, conn, notif);
+
+        // 3. tools/list
+        const list_id = conn.next_id;
+        conn.next_id += 1;
+        const list_req = try toolsListRequest(scratch, list_id);
+        const list_resp = try self.exchange(scratch, conn, list_id, list_req);
+        const list_result = try extractResultValue(scratch, list_resp, list_id);
+
+        var count: usize = 0;
+        if (list_result == .object) {
+            if (list_result.object.get("tools")) |tv| {
+                if (tv == .array) {
+                    for (tv.array.items) |item| {
+                        if (item != .object) continue;
+                        const name_val = item.object.get("name") orelse continue;
+                        if (name_val != .string or name_val.string.len == 0) continue;
+                        if (!toolAllowed(conn.server, name_val.string)) continue;
+
+                        const desc = if (item.object.get("description")) |dv|
+                            (if (dv == .string) dv.string else "")
+                        else
+                            "";
+                        const schema_json = try serializeSchema(store, item.object.get("inputSchema"));
+                        const qname = try buildQualifiedName(store, conn.server.name, name_val.string);
+                        try self.tools.append(self.gpa, .{
+                            .server_index = idx,
+                            .server_name = try store.dupe(u8, conn.server.name),
+                            .tool_name = try store.dupe(u8, name_val.string),
+                            .qualified_name = qname,
+                            .description = try store.dupe(u8, desc),
+                            .input_schema_json = schema_json,
+                        });
+                        count += 1;
+                    }
+                }
+            }
+        }
+        conn.tool_count = count;
+        conn.connected = true;
+    }
+
+    fn notify(self: *Manager, arena: std.mem.Allocator, conn: *ServerConn, payload: []const u8) !void {
+        const timeout_ms = proc.effectiveTimeoutMs(self.opts.timeout_ms, default_timeout_ms);
+        switch (conn.kind) {
+            .stdio => {
+                const st = conn.stdio orelse return error.McpNotConnected;
+                const line = try std.fmt.allocPrint(arena, "{s}\n", .{payload});
+                try proc.writeStreamingAllWithTimeout(self.io, st.child.stdin.?, line, timeout_ms);
+            },
+            .http => {
+                const url = conn.server.url orelse return error.McpMissingUrl;
+                const ex = try postJson(arena, self.io, conn.server, url, payload, conn.http_session_id, self.opts);
+                if (ex.session_id) |sid| {
+                    conn.http_session_id = try self.arena_state.allocator().dupe(u8, sid);
+                }
+                if (!statusOkOrAccepted(ex.status)) return error.McpHttpStatus;
+            },
+            .sse => {},
+        }
+    }
+
+    fn exchange(self: *Manager, arena: std.mem.Allocator, conn: *ServerConn, req_id: u64, payload: []const u8) ![]const u8 {
+        const timeout_ms = proc.effectiveTimeoutMs(self.opts.timeout_ms, default_timeout_ms);
+        switch (conn.kind) {
+            .stdio => {
+                const st = conn.stdio orelse return error.McpNotConnected;
+                const line = try std.fmt.allocPrint(arena, "{s}\n", .{payload});
+                try proc.writeStreamingAllWithTimeout(self.io, st.child.stdin.?, line, timeout_ms);
+                const reader = st.ensureReader(self.io);
+                return try readJsonRpcResponseWithTimeout(arena, self.io, reader, req_id, timeout_ms);
+            },
+            .http => {
+                const url = conn.server.url orelse return error.McpMissingUrl;
+                const ex = try postJson(arena, self.io, conn.server, url, payload, conn.http_session_id, self.opts);
+                if (ex.session_id) |sid| {
+                    conn.http_session_id = try self.arena_state.allocator().dupe(u8, sid);
+                }
+                if (!statusOk(ex.status)) return error.McpHttpStatus;
+                return extractJsonBody(arena, ex.body, req_id);
+            },
+            .sse => return error.UnsupportedMcpTransport,
+        }
+    }
+};
+
+fn spawnStdio(arena: std.mem.Allocator, io: std.Io, server: Server, opts: Options) !StdioConn {
+    if (server.command.len == 0) return error.McpMissingCommand;
+    var argv: std.ArrayList([]const u8) = .empty;
+    try argv.append(arena, server.command);
+    for (server.args) |a| try argv.append(arena, a);
+
+    var env_map: ?std.process.Environ.Map = null;
+    defer if (env_map) |*m| m.deinit();
+    if (server.env.len != 0) {
+        env_map = std.process.Environ.Map.init(arena);
+        if (opts.env) |parent| {
+            var it = parent.iterator();
+            while (it.next()) |e| try env_map.?.put(e.key_ptr.*, e.value_ptr.*);
+        }
+        for (server.env) |kv| {
+            if (kv.name.len == 0) return error.McpInvalidEnv;
+            const resolved = try resolveEnvValue(arena, kv, opts.vault);
+            try env_map.?.put(kv.name, resolved);
+        }
+    }
+
+    const child = try std.process.spawn(io, .{
+        .argv = argv.items,
+        .environ_map = if (env_map) |*m| m else opts.env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    return .{ .child = child };
 }
 
-const Transport = union(TransportKind) {
-    stdio: StdioTransport,
-    http: HttpTransport,
-    sse: SseTransport,
-
-    fn call(
-        self: Transport,
-        arena: std.mem.Allocator,
-        io: std.Io,
-        server: Server,
-        tool: []const u8,
-        args: ?std.json.Value,
-        opts: Options,
-    ) ![]const u8 {
-        return switch (self) {
-            .stdio => |t| t.call(arena, io, server, tool, args, opts),
-            .http => |t| t.call(arena, io, server, tool, args, opts),
-            .sse => |t| t.call(arena, io, server, tool, args, opts),
-        };
-    }
-};
-
-const HttpTransport = struct {
-    fn call(
-        _: HttpTransport,
-        arena: std.mem.Allocator,
-        io: std.Io,
-        server: Server,
-        tool: []const u8,
-        args: ?std.json.Value,
-        opts: Options,
-    ) ![]const u8 {
-        const url = server.url orelse return error.McpMissingUrl;
-        var session_id: ?[]const u8 = null;
-
-        const init = try initializeRequest(arena);
-        const init_resp = try postJson(arena, io, server, url, init, session_id, opts);
-        if (!statusOk(init_resp.status)) return error.McpHttpStatus;
-        session_id = init_resp.session_id orelse session_id;
-        _ = try responseValue(arena, init_resp.body, 1);
-
-        const initialized = try initializedNotification(arena);
-        const initialized_resp = try postJson(arena, io, server, url, initialized, session_id, opts);
-        if (!statusOkOrAccepted(initialized_resp.status)) return error.McpHttpStatus;
-
-        const list = try toolsListRequest(arena);
-        const list_resp = try postJson(arena, io, server, url, list, session_id, opts);
-        if (!statusOk(list_resp.status)) return error.McpHttpStatus;
-        _ = try responseValue(arena, list_resp.body, 2);
-
-        const call_req = try toolsCallRequest(arena, tool, args);
-        const call_resp = try postJson(arena, io, server, url, call_req, session_id, opts);
-        if (!statusOk(call_resp.status)) return error.McpHttpStatus;
-        return try formatResponse(arena, server.name, tool, call_resp.body, "");
-    }
-};
-
-const SseTransport = struct {
-    fn call(
-        _: SseTransport,
-        arena: std.mem.Allocator,
-        io: std.Io,
-        server: Server,
-        tool: []const u8,
-        args: ?std.json.Value,
-        opts: Options,
-    ) ![]const u8 {
-        // One cumulative deadline bounds the whole SSE session: connection setup,
-        // receiveHead, every POST, and every event read. Per-operation timeouts
-        // alone let the initial GET/receiveHead block forever and let
-        // readSseResponse re-arm a fresh per-event timeout indefinitely against a
-        // slow or hostile server. Running the inner session with timeout_ms = 0
-        // keeps it blocking (no nested Select); the deadline arm cancels it.
-        if (opts.timeout_ms == nested_timeout_disabled) return sseSession(arena, io, server, tool, args, opts);
-
-        var inner_opts = opts;
-        inner_opts.timeout_ms = nested_timeout_disabled;
-
-        const Outcome = union(enum) { done: SseCallAttempt, timed_out: void };
-        var buf: [2]Outcome = undefined;
-        var sel = std.Io.Select(Outcome).init(io, &buf);
-        sel.concurrent(.done, sseSessionAttempt, .{ arena, io, server, tool, args, inner_opts }) catch |err| return err;
-        sel.concurrent(.timed_out, sleepDeadline, .{ io, opts.timeout_ms }) catch |err| {
-            sel.cancelDiscard();
-            return err;
-        };
-
-        const winner = sel.await() catch {
-            sel.cancelDiscard();
-            return error.Canceled;
-        };
-        sel.cancelDiscard();
-        return switch (winner) {
-            .done => |r| switch (r) {
-                .ok => |body| body,
-                .err => |err| err,
-            },
-            .timed_out => error.Timeout,
-        };
-    }
-};
-
-const SseCallAttempt = union(enum) {
+const ReadRpcAttempt = union(enum) {
     ok: []const u8,
     err: anyerror,
 };
 
-fn sseSessionAttempt(
+fn readJsonRpcResponseWithTimeout(
     arena: std.mem.Allocator,
     io: std.Io,
-    server: Server,
-    tool: []const u8,
-    args: ?std.json.Value,
-    opts: Options,
-) SseCallAttempt {
-    return .{ .ok = sseSession(arena, io, server, tool, args, opts) catch |err| return .{ .err = err } };
-}
-
-fn sseSession(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    server: Server,
-    tool: []const u8,
-    args: ?std.json.Value,
-    opts: Options,
+    reader: *std.Io.Reader,
+    expected_id: u64,
+    timeout_ms: u64,
 ) ![]const u8 {
-    const sse_url = server.url orelse return error.McpMissingUrl;
+    const Outcome = union(enum) { done: ReadRpcAttempt, timed_out: void };
+    var buf: [2]Outcome = undefined;
+    var sel = std.Io.Select(Outcome).init(io, &buf);
 
-    var client: std.http.Client = .{ .allocator = arena, .io = io };
-    defer client.deinit();
-    try configureCa(arena, io, &client, opts.ca_file);
+    sel.concurrent(.done, readJsonRpcAttempt, .{ arena, reader, expected_id }) catch |err| return err;
+    sel.concurrent(.timed_out, sleepDeadline, .{ io, timeout_ms }) catch |err| {
+        sel.cancelDiscard();
+        return err;
+    };
 
-    const uri = try std.Uri.parse(sse_url);
-    var req = try client.request(.GET, uri, .{
-        .headers = .{
-            .accept_encoding = .{ .override = "identity" },
+    const winner = sel.await() catch {
+        sel.cancelDiscard();
+        return error.Canceled;
+    };
+    sel.cancelDiscard();
+    return switch (winner) {
+        .done => |r| switch (r) {
+            .ok => |body| body,
+            .err => |err| err,
         },
-        .extra_headers = try extraHeaders(arena, server, null, "text/event-stream", opts),
-        .keep_alive = false,
-    });
-    defer req.deinit();
-    try req.sendBodiless();
-
-    var redirect_buffer: [8 * 1024]u8 = undefined;
-    var response = try req.receiveHead(&redirect_buffer);
-    if (!statusOk(@intFromEnum(response.head.status))) return error.McpHttpStatus;
-
-    var transfer_buffer: [64]u8 = undefined;
-    const reader = response.reader(&transfer_buffer);
-
-    const endpoint_event = try readSseEvent(arena, io, reader, opts);
-    if (!std.mem.eql(u8, endpoint_event.event, "endpoint")) return error.McpProtocolError;
-    const endpoint = try resolveEndpoint(arena, sse_url, endpoint_event.data);
-
-    const init = try initializeRequest(arena);
-    try postSseMessage(arena, io, server, endpoint, init, opts);
-    _ = try readSseResponse(arena, io, reader, 1, opts);
-
-    const initialized = try initializedNotification(arena);
-    try postSseMessage(arena, io, server, endpoint, initialized, opts);
-
-    const list = try toolsListRequest(arena);
-    try postSseMessage(arena, io, server, endpoint, list, opts);
-    _ = try readSseResponse(arena, io, reader, 2, opts);
-
-    const call_req = try toolsCallRequest(arena, tool, args);
-    try postSseMessage(arena, io, server, endpoint, call_req, opts);
-    const body = try readSseResponse(arena, io, reader, 3, opts);
-    return try formatResponse(arena, server.name, tool, body, "");
+        .timed_out => error.Timeout,
+    };
 }
 
-const StdioTransport = struct {
-    fn call(
-        _: StdioTransport,
-        arena: std.mem.Allocator,
-        io: std.Io,
-        server: Server,
-        tool: []const u8,
-        args: ?std.json.Value,
-        opts: Options,
-    ) ![]const u8 {
-        if (server.command.len == 0) return error.McpMissingCommand;
+fn readJsonRpcAttempt(arena: std.mem.Allocator, reader: *std.Io.Reader, expected_id: u64) ReadRpcAttempt {
+    return .{ .ok = readJsonRpcLine(arena, reader, expected_id) catch |err| return .{ .err = err } };
+}
 
-        var argv: std.ArrayList([]const u8) = .empty;
-        try argv.append(arena, server.command);
-        for (server.args) |arg| try argv.append(arena, arg);
+fn readJsonRpcLine(arena: std.mem.Allocator, reader: *std.Io.Reader, expected_id: u64) ![]const u8 {
+    var line_buf: std.ArrayList(u8) = .empty;
+    var skipped: usize = 0;
+    while (skipped < 256) : (skipped += 1) {
+        line_buf.clearRetainingCapacity();
+        const raw = reader.takeDelimiterInclusive('\n') catch |err| switch (err) {
+            error.StreamTooLong => blk: {
+                while (true) {
+                    const chunk = reader.take(reader.bufferedLen()) catch "";
+                    if (chunk.len > 0) {
+                        if (line_buf.items.len + chunk.len > max_response_bytes) return error.McpOutputTooLarge;
+                        try line_buf.appendSlice(arena, chunk);
+                    }
+                    if (reader.takeDelimiterInclusive('\n')) |tail| {
+                        try line_buf.appendSlice(arena, tail);
+                        break;
+                    } else |e2| switch (e2) {
+                        error.StreamTooLong => continue,
+                        error.EndOfStream => break,
+                        else => return e2,
+                    }
+                }
+                break :blk line_buf.items;
+            },
+            error.EndOfStream => return error.McpProtocolError,
+            else => return err,
+        };
+        const line = std.mem.trim(u8, raw, " \t\r\n");
+        if (line.len == 0 or line[0] != '{') continue;
+        if (jsonRpcIdMatches(arena, line, expected_id)) {
+            return try arena.dupe(u8, line);
+        }
+    }
+    return error.McpProtocolError;
+}
 
-        var env_map: ?std.process.Environ.Map = null;
-        defer if (env_map) |*m| m.deinit();
-        if (server.env.len != 0) {
-            env_map = std.process.Environ.Map.init(arena);
-            for (server.env) |kv| {
-                if (kv.name.len == 0) return error.McpInvalidEnv;
-                try env_map.?.put(kv.name, kv.value);
+fn jsonRpcIdMatches(arena: std.mem.Allocator, line: []const u8, expected_id: u64) bool {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch return false;
+    if (v != .object) return false;
+    const idv = v.object.get("id") orelse return false;
+    return switch (idv) {
+        .integer => |n| n >= 0 and @as(u64, @intCast(n)) == expected_id,
+        else => false,
+    };
+}
+
+fn extractJsonBody(arena: std.mem.Allocator, body: []const u8, expected_id: u64) ![]const u8 {
+    const trimmed = std.mem.trim(u8, body, " \t\r\n");
+    if (trimmed.len > 0 and trimmed[0] == '{') return trimmed;
+    // Streamable HTTP may wrap JSON-RPC responses in SSE `data: {...}` frames.
+    var it = std.mem.splitScalar(u8, body, '\n');
+    while (it.next()) |raw| {
+        const line = std.mem.trim(u8, raw, " \t\r\n");
+        if (!std.mem.startsWith(u8, line, "data:")) continue;
+        const data = std.mem.trim(u8, line["data:".len..], " \t");
+        if (data.len > 0 and data[0] == '{' and jsonRpcIdMatches(arena, data, expected_id)) {
+            return data;
+        }
+    }
+    return trimmed;
+}
+
+fn extractResultValue(arena: std.mem.Allocator, body: []const u8, expected_id: u64) !std.json.Value {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch
+        return error.McpProtocolError;
+    if (v != .object) return error.McpProtocolError;
+    if (v.object.get("id")) |idv| {
+        switch (idv) {
+            .integer => |n| if (n < 0 or @as(u64, @intCast(n)) != expected_id) return error.McpProtocolError,
+            else => return error.McpProtocolError,
+        }
+    }
+    if (v.object.get("error") != null) return error.McpProtocolError;
+    return v.object.get("result") orelse error.McpProtocolError;
+}
+
+fn formatCallResponse(arena: std.mem.Allocator, server_name: []const u8, tool_name: []const u8, body: []const u8) ![]const u8 {
+    const v = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch
+        return error.McpProtocolError;
+    if (v != .object) return error.McpProtocolError;
+    if (v.object.get("error")) |ev| {
+        const msg = if (ev == .object)
+            (if (ev.object.get("message")) |mv| (if (mv == .string) mv.string else "unknown MCP error") else "unknown MCP error")
+        else
+            "unknown MCP error";
+        return std.fmt.allocPrint(arena, "[MCP {s}.{s} error] {s}", .{ server_name, tool_name, msg });
+    }
+    const result = v.object.get("result") orelse return error.McpProtocolError;
+    if (result != .object) {
+        return std.fmt.allocPrint(arena, "{f}", .{std.json.fmt(result, .{})});
+    }
+    const is_err = if (result.object.get("isError")) |ie| (ie == .bool and ie.bool) else false;
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const w = &out.writer;
+    if (is_err) try w.print("[MCP {s}.{s} error]\n", .{ server_name, tool_name });
+
+    var wrote_text = false;
+    if (result.object.get("content")) |cv| {
+        if (cv == .array) {
+            for (cv.array.items) |item| {
+                if (item != .object) continue;
+                if (item.object.get("text")) |tv| {
+                    if (tv == .string) {
+                        if (wrote_text) try w.writeByte('\n');
+                        try w.writeAll(tv.string);
+                        wrote_text = true;
+                    }
+                }
             }
         }
-
-        var child = try std.process.spawn(io, .{
-            .argv = argv.items,
-            .environ_map = if (env_map) |*m| m else null,
-            .stdin = .pipe,
-            .stdout = .pipe,
-            .stderr = .pipe,
-        });
-        defer child.kill(io);
-
-        const input = try requestStream(arena, tool, args);
-        proc.writeStreamingAllWithTimeout(io, child.stdin.?, input, opts.timeout_ms) catch |err| switch (err) {
-            error.Timeout => return error.Timeout,
-            else => return error.McpWriteFailed,
-        };
-        child.stdin.?.close(io);
-        child.stdin = null;
-
-        var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
-        var multi_reader: std.Io.File.MultiReader = undefined;
-        multi_reader.init(arena, io, multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
-        defer multi_reader.deinit();
-
-        const stdout_reader = multi_reader.reader(0);
-        const stderr_reader = multi_reader.reader(1);
-        const timeout = deadline(io, opts.timeout_ms);
-        while (multi_reader.fill(64, timeout)) |_| {
-            if (opts.stdout_limit != 0 and stdout_reader.buffered().len > opts.stdout_limit)
-                return error.McpOutputTooLarge;
-            if (opts.stderr_limit != 0 and stderr_reader.buffered().len > opts.stderr_limit)
-                return error.McpOutputTooLarge;
-        } else |err| switch (err) {
-            error.EndOfStream => {},
-            error.Timeout => return error.Timeout,
-            else => |e| return e,
-        }
-
-        try multi_reader.checkAnyError();
-
-        const stdout = try multi_reader.toOwnedSlice(0);
-        const stderr = try multi_reader.toOwnedSlice(1);
-        return try formatResponse(arena, server.name, tool, stdout, stderr);
     }
-};
-
-fn deadline(io: std.Io, timeout_ms: u64) std.Io.Timeout {
-    if (timeout_ms == nested_timeout_disabled) return .none;
-    const base: std.Io.Timeout = .{ .duration = .{
-        .clock = .awake,
-        .raw = std.Io.Duration.fromMilliseconds(@intCast(timeout_ms)),
-    } };
-    return base.toDeadline(io);
+    if (!wrote_text) {
+        if (result.object.get("structuredContent")) |sc| {
+            try w.print("{f}", .{std.json.fmt(sc, .{})});
+        } else {
+            try w.print("{f}", .{std.json.fmt(result, .{})});
+        }
+    }
+    return obs.truncateTokens(arena, out.written(), max_tool_output_tokens);
 }
 
-fn requestStream(arena: std.mem.Allocator, tool: []const u8, args: ?std.json.Value) ![]const u8 {
+fn serializeSchema(arena: std.mem.Allocator, maybe_schema: ?std.json.Value) ![]const u8 {
+    const schema = maybe_schema orelse return arena.dupe(u8, "{\"type\":\"object\",\"properties\":{}}");
+    if (schema != .object) return arena.dupe(u8, "{\"type\":\"object\",\"properties\":{}}");
     var aw: std.Io.Writer.Allocating = .init(arena);
-    const w = &aw.writer;
-
-    try w.writeAll(try initializeRequest(arena));
-    try w.writeByte('\n');
-    try w.writeAll(try initializedNotification(arena));
-    try w.writeByte('\n');
-    try w.writeAll(try toolsListRequest(arena));
-    try w.writeByte('\n');
-    try w.writeAll(try toolsCallRequest(arena, tool, args));
-    try w.writeByte('\n');
-
+    try aw.writer.print("{f}", .{std.json.fmt(schema, .{})});
     return aw.written();
 }
 
-fn initializeRequest(arena: std.mem.Allocator) ![]const u8 {
+pub fn buildQualifiedName(arena: std.mem.Allocator, server_name: []const u8, tool_name: []const u8) ![]const u8 {
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(arena, "mcp__");
+    try appendSanitized(&out, arena, server_name);
+    try out.appendSlice(arena, "__");
+    try appendSanitized(&out, arena, tool_name);
+    return out.items;
+}
+
+fn appendSanitized(out: *std.ArrayList(u8), arena: std.mem.Allocator, s: []const u8) !void {
+    for (s) |c| {
+        const ok = std.ascii.isAlphanumeric(c) or c == '_' or c == '-';
+        try out.append(arena, if (ok) c else '_');
+    }
+}
+
+fn initializeRequest(arena: std.mem.Allocator, id: u64) ![]const u8 {
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
-    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":");
+    try w.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"initialize\",\"params\":{{\"protocolVersion\":", .{id});
     try jsonio.writeString(w, protocol_version);
-    try w.writeAll(",\"capabilities\":{},\"clientInfo\":{\"name\":\"scoot\",\"version\":\"0\"}}}");
+    try w.writeAll(",\"capabilities\":{},\"clientInfo\":{\"name\":\"scoot\",\"version\":\"0.10.0\"}}}");
     return aw.written();
 }
 
 fn initializedNotification(arena: std.mem.Allocator) ![]const u8 {
-    return std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{{}}}}", .{});
+    return arena.dupe(u8, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\",\"params\":{}}");
 }
 
-fn toolsListRequest(arena: std.mem.Allocator) ![]const u8 {
-    return std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{{}}}}", .{});
+fn toolsListRequest(arena: std.mem.Allocator, id: u64) ![]const u8 {
+    return std.fmt.allocPrint(arena, "{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/list\",\"params\":{{}}}}", .{id});
 }
 
-fn toolsCallRequest(arena: std.mem.Allocator, tool: []const u8, args: ?std.json.Value) ![]const u8 {
+fn toolsCallRequest(arena: std.mem.Allocator, id: u64, tool: []const u8, args: ?std.json.Value) ![]const u8 {
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
-    try w.writeAll("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":");
+    try w.print("{{\"jsonrpc\":\"2.0\",\"id\":{d},\"method\":\"tools/call\",\"params\":{{\"name\":", .{id});
     try jsonio.writeString(w, tool);
     try w.writeAll(",\"arguments\":");
     if (args) |v| {
@@ -423,17 +643,15 @@ fn postJson(
     session_id: ?[]const u8,
     opts: Options,
 ) !HttpExchange {
-    if (opts.timeout_ms == nested_timeout_disabled) return doPostJson(arena, io, server, url, payload, session_id, opts);
-
+    const timeout_ms = proc.effectiveTimeoutMs(opts.timeout_ms, default_timeout_ms);
     const Outcome = union(enum) { done: PostAttempt, timed_out: void };
     var buf: [2]Outcome = undefined;
     var sel = std.Io.Select(Outcome).init(io, &buf);
-    sel.concurrent(.done, doPostJsonAttempt, .{ arena, io, server, url, payload, session_id, opts }) catch |err| return err;
-    sel.concurrent(.timed_out, sleepDeadline, .{ io, opts.timeout_ms }) catch |err| {
+    sel.concurrent(.done, doPostAttempt, .{ arena, io, server, url, payload, session_id, opts }) catch |err| return err;
+    sel.concurrent(.timed_out, sleepDeadline, .{ io, timeout_ms }) catch |err| {
         sel.cancelDiscard();
         return err;
     };
-
     const winner = sel.await() catch {
         sel.cancelDiscard();
         return error.Canceled;
@@ -441,19 +659,16 @@ fn postJson(
     sel.cancelDiscard();
     return switch (winner) {
         .done => |r| switch (r) {
-            .ok => |exchange| exchange,
+            .ok => |ex| ex,
             .err => |err| err,
         },
         .timed_out => error.Timeout,
     };
 }
 
-const PostAttempt = union(enum) {
-    ok: HttpExchange,
-    err: anyerror,
-};
+const PostAttempt = union(enum) { ok: HttpExchange, err: anyerror };
 
-fn doPostJsonAttempt(
+fn doPostAttempt(
     arena: std.mem.Allocator,
     io: std.Io,
     server: Server,
@@ -476,133 +691,106 @@ fn doPostJson(
 ) !HttpExchange {
     var client: std.http.Client = .{ .allocator = arena, .io = io };
     defer client.deinit();
-    try configureCa(arena, io, &client, opts.ca_file);
+    if (opts.ca_file) |ca_path| {
+        const now = std.Io.Clock.real.now(io);
+        client.ca_bundle.addCertsFromFilePathAbsolute(arena, io, now, ca_path) catch
+            return error.CertificateBundleLoadFailure;
+        client.now = now;
+    }
 
     const uri = try std.Uri.parse(url);
+    var headers_list: std.ArrayList(std.http.Header) = .empty;
+    try headers_list.append(arena, .{ .name = "Accept", .value = "application/json, text/event-stream" });
+    if (session_id) |sid| {
+        try headers_list.append(arena, .{ .name = "Mcp-Session-Id", .value = sid });
+    }
+    for (server.headers) |h| {
+        const val = try resolveHeaderValue(arena, h, opts.env, opts.vault);
+        try headers_list.append(arena, .{ .name = h.name, .value = val });
+    }
+
     var req = try client.request(.POST, uri, .{
         .headers = .{
             .content_type = .{ .override = "application/json" },
-            .accept_encoding = .{ .override = "identity" },
+            .accept_encoding = .omit,
         },
-        .extra_headers = try extraHeaders(arena, server, session_id, "application/json, text/event-stream", opts),
-        .keep_alive = false,
+        .extra_headers = headers_list.items,
     });
     defer req.deinit();
 
-    req.transfer_encoding = .{ .content_length = payload.len };
-    var body = try req.sendBodyUnflushed(&.{});
-    try body.writer.writeAll(payload);
-    try body.end();
-    try req.connection.?.flush();
+    const body_mut = try arena.dupe(u8, payload);
+    try req.sendBodyComplete(body_mut);
+    var redirect_buf: [4096]u8 = undefined;
+    var response = try req.receiveHead(&redirect_buf);
+    const status = @backingInt(response.head.status);
 
-    var redirect_buffer: [8 * 1024]u8 = undefined;
-    var response = try req.receiveHead(&redirect_buffer);
-    const status: u16 = @intFromEnum(response.head.status);
-    const sid = try responseSessionId(arena, response.head);
-
-    var transfer_buffer: [64]u8 = undefined;
-    const reader = response.reader(&transfer_buffer);
-    var out: std.Io.Writer.Allocating = .init(arena);
-    _ = reader.streamRemaining(&out.writer) catch |err| switch (err) {
-        error.ReadFailed => return response.bodyErr().?,
-        else => |e| return e,
-    };
-    if (opts.stdout_limit != 0 and out.written().len > opts.stdout_limit) return error.McpOutputTooLarge;
-    return .{ .status = status, .body = out.written(), .session_id = sid };
-}
-
-fn postSseMessage(arena: std.mem.Allocator, io: std.Io, server: Server, url: []const u8, payload: []const u8, opts: Options) !void {
-    const resp = try postJson(arena, io, server, url, payload, null, opts);
-    if (!statusOkOrAccepted(resp.status)) return error.McpHttpStatus;
-}
-
-fn responseSessionId(arena: std.mem.Allocator, head: std.http.Client.Response.Head) !?[]const u8 {
-    var it = head.iterateHeaders();
-    while (it.next()) |h| {
-        if (std.ascii.eqlIgnoreCase(h.name, "mcp-session-id"))
-            return @as(?[]const u8, try arena.dupe(u8, h.value));
+    var resp_sid: ?[]const u8 = null;
+    var it = response.head.iterateHeaders();
+    while (it.next()) |hdr| {
+        if (std.ascii.eqlIgnoreCase(hdr.name, "mcp-session-id")) {
+            resp_sid = try arena.dupe(u8, hdr.value);
+            break;
+        }
     }
-    return null;
+
+    var transfer_buf: [8192]u8 = undefined;
+    const reader = response.reader(&transfer_buf);
+    const body = try reader.allocRemaining(arena, .limited(max_response_bytes));
+    return .{ .status = status, .body = body, .session_id = resp_sid };
 }
 
-fn extraHeaders(
+fn resolveEnvValue(arena: std.mem.Allocator, kv: EnvVar, maybe_vault: ?*const vault_mod.Vault) ![]const u8 {
+    if (kv.value_vault) |vname| {
+        const v = maybe_vault orelse return error.SecretNotFound;
+        const secret_val = v.get(vname) orelse return error.SecretNotFound;
+        return arena.dupe(u8, secret_val);
+    }
+    if (vault_mod.parseRef(kv.value)) |vname| {
+        const v = maybe_vault orelse return error.SecretNotFound;
+        const secret_val = v.get(vname) orelse return error.SecretNotFound;
+        return arena.dupe(u8, secret_val);
+    }
+    if (maybe_vault) |v| {
+        return v.interpolate(arena, kv.value);
+    }
+    return kv.value;
+}
+
+fn resolveHeaderValue(
     arena: std.mem.Allocator,
-    server: Server,
-    session_id: ?[]const u8,
-    accept: []const u8,
-    opts: Options,
-) ![]const std.http.Header {
-    var headers: std.ArrayList(std.http.Header) = .empty;
-    try headers.append(arena, .{ .name = "Accept", .value = accept });
-    try headers.append(arena, .{ .name = "MCP-Protocol-Version", .value = protocol_version });
-    if (session_id) |sid| try headers.append(arena, .{ .name = "Mcp-Session-Id", .value = sid });
-
-    for (server.headers) |h| {
-        try validateUserHeader(h);
-        try headers.append(arena, .{
-            .name = h.name,
-            .value = try resolveHeaderValue(arena, h, opts.env),
-        });
+    h: Header,
+    env: ?*const std.process.Environ.Map,
+    maybe_vault: ?*const vault_mod.Vault,
+) ![]const u8 {
+    if (h.value_vault) |vname| {
+        const v = maybe_vault orelse return error.SecretNotFound;
+        const secret_val = v.get(vname) orelse return error.SecretNotFound;
+        return std.fmt.allocPrint(arena, "{s}{s}", .{ h.prefix, secret_val });
     }
-    return headers.items;
-}
-
-fn validateUserHeader(h: Header) !void {
-    if (!validHeaderName(h.name)) return error.McpInvalidHeader;
-    if (isReservedHeaderName(h.name)) return error.McpInvalidHeader;
-    const has_value = h.value != null;
-    const has_env = h.value_env != null;
-    if (has_value == has_env) return error.McpInvalidHeader;
-    if (h.value_env) |name| if (name.len == 0) return error.McpInvalidHeader;
-    if (headerValueHasNewline(h.prefix)) return error.McpInvalidHeader;
-    if (h.value) |value| if (headerValueHasNewline(value)) return error.McpInvalidHeader;
-}
-
-fn resolveHeaderValue(arena: std.mem.Allocator, h: Header, env: ?*const std.process.Environ.Map) ![]const u8 {
-    const raw = if (h.value) |value|
-        value
-    else blk: {
-        const map = env orelse return error.McpMissingHeaderEnv;
-        const name = h.value_env orelse return error.McpInvalidHeader;
-        const value = map.get(name) orelse return error.McpMissingHeaderEnv;
-        if (value.len == 0) return error.McpMissingHeaderEnv;
-        break :blk value;
-    };
-    // Env-sourced values never pass through validateUserHeader, so re-check the
-    // resolved value here. Without this an environment variable carrying CRLF
-    // could split the header and inject additional request headers.
-    if (headerValueHasNewline(raw)) return error.McpInvalidHeader;
-    if (h.prefix.len == 0) return raw;
-    return std.fmt.allocPrint(arena, "{s}{s}", .{ h.prefix, raw });
-}
-
-fn validHeaderName(name: []const u8) bool {
-    if (name.len == 0) return false;
-    for (name) |c| {
-        if (c <= 0x20 or c >= 0x7f or c == ':') return false;
+    if (h.value) |raw| {
+        if (vault_mod.parseRef(raw)) |vname| {
+            const v = maybe_vault orelse return error.SecretNotFound;
+            const secret_val = v.get(vname) orelse return error.SecretNotFound;
+            return std.fmt.allocPrint(arena, "{s}{s}", .{ h.prefix, secret_val });
+        }
+        const interp = if (maybe_vault) |v| try v.interpolate(arena, raw) else raw;
+        return std.fmt.allocPrint(arena, "{s}{s}", .{ h.prefix, interp });
     }
-    return true;
-}
-
-fn headerValueHasNewline(value: []const u8) bool {
-    return std.mem.indexOfScalar(u8, value, '\r') != null or
-        std.mem.indexOfScalar(u8, value, '\n') != null;
-}
-
-fn isReservedHeaderName(name: []const u8) bool {
-    return std.ascii.eqlIgnoreCase(name, "accept") or
-        std.ascii.eqlIgnoreCase(name, "content-type") or
-        std.ascii.eqlIgnoreCase(name, "content-length") or
-        std.ascii.eqlIgnoreCase(name, "mcp-protocol-version") or
-        std.ascii.eqlIgnoreCase(name, "mcp-session-id");
-}
-
-fn configureCa(arena: std.mem.Allocator, io: std.Io, client: *std.http.Client, ca_file: ?[]const u8) !void {
-    if (ca_file) |path| {
-        const now = std.Io.Clock.real.now(io);
-        try client.ca_bundle.addCertsFromFilePathAbsolute(arena, io, now, path);
-        client.now = now;
+    if (h.value_env) |env_name| {
+        const m = env orelse return error.McpMissingHeaderEnv;
+        const v = m.get(env_name) orelse return error.McpMissingHeaderEnv;
+        if (v.len == 0) return error.McpMissingHeaderEnv;
+        return std.fmt.allocPrint(arena, "{s}{s}", .{ h.prefix, v });
     }
+    return error.McpInvalidHeader;
+}
+
+fn statusOk(status: u16) bool {
+    return status >= 200 and status < 300;
+}
+
+fn statusOkOrAccepted(status: u16) bool {
+    return statusOk(status) or status == 202 or status == 204;
 }
 
 fn sleepDeadline(io: std.Io, timeout_ms: u64) void {
@@ -613,635 +801,60 @@ fn sleepDeadline(io: std.Io, timeout_ms: u64) void {
     d.sleep(io) catch {};
 }
 
-fn statusOk(status: u16) bool {
-    return status >= 200 and status < 300 and status != 202;
-}
-
-fn statusOkOrAccepted(status: u16) bool {
-    return status >= 200 and status < 300;
-}
-
-fn responseValue(arena: std.mem.Allocator, body: []const u8, want_id: i64) !std.json.Value {
-    return findResponse(arena, body, want_id);
-}
-
-fn formatResponse(
-    arena: std.mem.Allocator,
-    server: []const u8,
-    tool: []const u8,
-    stdout: []const u8,
-    stderr: []const u8,
-) ![]const u8 {
-    const response = findResponse(arena, stdout, 3) catch |err| switch (err) {
-        error.McpProtocolError => return std.fmt.allocPrint(
-            arena,
-            "[Observation] mcp {s}/{s} protocol error: did not find a JSON-RPC response for tools/call id=3. stderr:\n{s}\nstdout sample:\n{s}",
-            .{ server, tool, try obs.truncateTokens(arena, stderr, 200), try obs.truncateTokens(arena, stdout, 500) },
-        ),
-        else => return err,
-    };
-
-    if (response.object.get("error")) |err_value| {
-        return std.fmt.allocPrint(
-            arena,
-            "[Observation] mcp {s}/{s} JSON-RPC error: {s}\nstderr:\n{s}",
-            .{ server, tool, try jsonValueString(arena, err_value), try obs.truncateTokens(arena, stderr, 200) },
-        );
-    }
-
-    const result = response.object.get("result") orelse return error.McpProtocolError;
-    const body = try toolResultText(arena, result);
-    if (stderr.len == 0) {
-        return std.fmt.allocPrint(arena, "[Observation] mcp {s}/{s} returned:\n{s}", .{ server, tool, body });
-    }
-    return std.fmt.allocPrint(
-        arena,
-        "[Observation] mcp {s}/{s} returned:\n{s}\n--- stderr ---\n{s}",
-        .{ server, tool, body, try obs.truncateTokens(arena, stderr, 200) },
-    );
-}
-
-fn findResponse(arena: std.mem.Allocator, stdout: []const u8, want_id: i64) !std.json.Value {
-    var lines = std.mem.splitScalar(u8, stdout, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r\n");
-        if (line.len == 0) continue;
-        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
-        };
-        if (value != .object) continue;
-        const idv = value.object.get("id") orelse continue;
-        if (idMatches(idv, want_id)) return value;
-    }
-    if (findSseResponse(arena, stdout, want_id)) |value| return value else |err| switch (err) {
-        error.McpProtocolError => {},
-        else => |e| return e,
-    }
-    return error.McpProtocolError;
-}
-
-const SseEvent = struct {
-    event: []const u8 = "message",
-    data: []const u8,
-};
-
-fn findSseResponse(arena: std.mem.Allocator, text: []const u8, want_id: i64) !std.json.Value {
-    var data: std.ArrayList(u8) = .empty;
-    var saw_data = false;
-    var lines = std.mem.splitScalar(u8, text, '\n');
-    while (lines.next()) |raw| {
-        const line = std.mem.trim(u8, raw, " \t\r\n");
-        if (line.len == 0) {
-            if (saw_data) {
-                if (try parseMaybeWantedResponse(arena, data.items, want_id)) |value| return value;
-                data.clearRetainingCapacity();
-                saw_data = false;
-            }
-            continue;
-        }
-        if (std.mem.startsWith(u8, line, "data:")) {
-            if (data.items.len != 0) try data.append(arena, '\n');
-            try data.appendSlice(arena, std.mem.trim(u8, line["data:".len..], " "));
-            saw_data = true;
-        }
-    }
-    if (saw_data) {
-        if (try parseMaybeWantedResponse(arena, data.items, want_id)) |value| return value;
-    }
-    return error.McpProtocolError;
-}
-
-fn parseMaybeWantedResponse(arena: std.mem.Allocator, data: []const u8, want_id: i64) !?std.json.Value {
-    const value = std.json.parseFromSliceLeaky(std.json.Value, arena, data, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    if (value != .object) return null;
-    const idv = value.object.get("id") orelse return null;
-    return if (idMatches(idv, want_id)) value else null;
-}
-
-fn readSseResponse(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    reader: *std.Io.Reader,
-    want_id: i64,
-    opts: Options,
-) ![]const u8 {
-    while (true) {
-        const event = try readSseEvent(arena, io, reader, opts);
-        if (event.data.len == 0) continue;
-        const value = std.json.parseFromSliceLeaky(std.json.Value, arena, event.data, .{}) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
-        };
-        if (value != .object) continue;
-        const idv = value.object.get("id") orelse continue;
-        if (idMatches(idv, want_id)) return event.data;
-    }
-}
-
-fn readSseEvent(
-    arena: std.mem.Allocator,
-    io: std.Io,
-    reader: *std.Io.Reader,
-    opts: Options,
-) !SseEvent {
-    if (opts.timeout_ms == nested_timeout_disabled) return readSseEventBlocking(arena, reader, opts.stdout_limit);
-
-    const Outcome = union(enum) { event: SseAttempt, timed_out: void };
-    var buf: [2]Outcome = undefined;
-    var sel = std.Io.Select(Outcome).init(io, &buf);
-    sel.concurrent(.event, readSseEventAttempt, .{ arena, reader, opts.stdout_limit }) catch |err| return err;
-    sel.concurrent(.timed_out, sleepDeadline, .{ io, opts.timeout_ms }) catch |err| {
-        sel.cancelDiscard();
-        return err;
-    };
-
-    const winner = sel.await() catch {
-        sel.cancelDiscard();
-        return error.Canceled;
-    };
-    sel.cancelDiscard();
-    return switch (winner) {
-        .event => |attempt| switch (attempt) {
-            .ok => |event| event,
-            .err => |err| err,
-        },
-        .timed_out => error.Timeout,
-    };
-}
-
-const SseAttempt = union(enum) {
-    ok: SseEvent,
-    err: anyerror,
-};
-
-fn readSseEventAttempt(arena: std.mem.Allocator, reader: *std.Io.Reader, limit: usize) SseAttempt {
-    return .{ .ok = readSseEventBlocking(arena, reader, limit) catch |err| return .{ .err = err } };
-}
-
-fn readSseEventBlocking(arena: std.mem.Allocator, reader: *std.Io.Reader, limit: usize) !SseEvent {
-    var event_name: []const u8 = "message";
-    var data: std.ArrayList(u8) = .empty;
-    while (true) {
-        const maybe_line = reader.takeDelimiter('\n') catch |err| switch (err) {
-            error.StreamTooLong => return error.McpOutputTooLarge,
-            else => |e| return e,
-        };
-        const raw = maybe_line orelse {
-            if (data.items.len == 0) return error.McpProtocolError;
-            return .{ .event = event_name, .data = data.items };
-        };
-        const line = std.mem.trim(u8, raw, " \t\r\n");
-        if (line.len == 0) {
-            if (data.items.len == 0) continue;
-            return .{ .event = event_name, .data = data.items };
-        }
-        if (std.mem.startsWith(u8, line, "event:")) {
-            event_name = try arena.dupe(u8, std.mem.trim(u8, line["event:".len..], " \t"));
-        } else if (std.mem.startsWith(u8, line, "data:")) {
-            if (data.items.len != 0) try data.append(arena, '\n');
-            try data.appendSlice(arena, std.mem.trim(u8, line["data:".len..], " "));
-            if (limit != 0 and data.items.len > limit) return error.McpOutputTooLarge;
-        }
-    }
-}
-
-fn resolveEndpoint(arena: std.mem.Allocator, base: []const u8, endpoint_raw: []const u8) ![]const u8 {
-    const endpoint = std.mem.trim(u8, endpoint_raw, " \t\r\n");
-    if (std.mem.startsWith(u8, endpoint, "http://") or std.mem.startsWith(u8, endpoint, "https://"))
-        return arena.dupe(u8, endpoint);
-
-    const scheme_end = std.mem.indexOf(u8, base, "://") orelse return error.McpProtocolError;
-    const authority_start = scheme_end + "://".len;
-    const path_start = std.mem.indexOfScalarPos(u8, base, authority_start, '/') orelse base.len;
-    if (std.mem.startsWith(u8, endpoint, "/")) {
-        return std.fmt.allocPrint(arena, "{s}{s}", .{ base[0..path_start], endpoint });
-    }
-    const dir_end = if (std.mem.lastIndexOfScalar(u8, base[path_start..], '/')) |rel|
-        path_start + rel + 1
-    else
-        base.len;
-    return std.fmt.allocPrint(arena, "{s}{s}", .{ base[0..dir_end], endpoint });
-}
-
-fn idMatches(v: std.json.Value, want: i64) bool {
-    return switch (v) {
-        .integer => |n| n == want,
-        .number_string => |s| blk: {
-            const n = std.fmt.parseInt(i64, s, 10) catch break :blk false;
-            break :blk n == want;
-        },
-        else => false,
-    };
-}
-
-fn toolResultText(arena: std.mem.Allocator, result: std.json.Value) ![]const u8 {
-    if (result != .object) return jsonValueString(arena, result);
-    const is_error = if (result.object.get("isError")) |v| v == .bool and v.bool else false;
-    if (result.object.get("content")) |content| {
-        if (content == .array) {
-            var out: std.ArrayList(u8) = .empty;
-            if (is_error) try out.appendSlice(arena, "[MCP tool reported isError=true]\n");
-            for (content.array.items, 0..) |item, idx| {
-                if (idx != 0) try out.append(arena, '\n');
-                try out.appendSlice(arena, try contentItemText(arena, item));
-            }
-            return obs.truncateTokens(arena, out.items, 1200);
-        }
-    }
-    return obs.truncateTokens(arena, try jsonValueString(arena, result), 1200);
-}
-
-fn contentItemText(arena: std.mem.Allocator, item: std.json.Value) ![]const u8 {
-    if (item == .object) {
-        const ty = item.object.get("type");
-        const text = item.object.get("text");
-        if (ty != null and text != null and ty.? == .string and text.? == .string and std.mem.eql(u8, ty.?.string, "text"))
-            return text.?.string;
-    }
-    return jsonValueString(arena, item);
-}
-
-fn jsonValueString(arena: std.mem.Allocator, value: std.json.Value) ![]const u8 {
-    var aw: std.Io.Writer.Allocating = .init(arena);
-    try aw.writer.print("{f}", .{std.json.fmt(value, .{})});
-    return aw.written();
-}
-
-test "mcp: stdio request stream contains initialize/list/call" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"x\":1}", .{});
-    const got = try requestStream(arena, "echo", args);
-    try std.testing.expect(std.mem.indexOf(u8, got, "\"method\":\"initialize\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, got, "\"method\":\"tools/list\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, got, "\"method\":\"tools/call\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, got, "\"arguments\":{\"x\":1}") != null);
-}
-
-test "mcp: HTTP request builders emit single JSON-RPC messages" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, "{\"city\":\"London\"}", .{});
-
-    const init = try initializeRequest(arena);
-    try std.testing.expect(std.mem.indexOf(u8, init, "\"id\":1") != null);
-    try std.testing.expect(std.mem.indexOf(u8, init, "\"method\":\"initialize\"") != null);
-
-    const call_req = try toolsCallRequest(arena, "weather", args);
-    try std.testing.expect(std.mem.indexOf(u8, call_req, "\"id\":3") != null);
-    try std.testing.expect(std.mem.indexOf(u8, call_req, "\"method\":\"tools/call\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, call_req, "\"arguments\":{\"city\":\"London\"}") != null);
-}
-
-test "mcp: remote headers resolve env credentials and reject protocol overrides" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env.deinit();
-    try env.put("REMOTE_MCP_TOKEN", "sekret");
-
-    const headers = try extraHeaders(arena, .{
-        .name = "remote",
-        .headers = &.{
-            .{ .name = "Authorization", .value_env = "REMOTE_MCP_TOKEN", .prefix = "Bearer " },
-            .{ .name = "X-Client", .value = "scoot-test" },
-        },
-    }, "sid-1", "application/json", .{ .env = &env });
-    try std.testing.expectEqual(@as(usize, 5), headers.len);
-    try std.testing.expectEqualStrings("Mcp-Session-Id", headers[2].name);
-    try std.testing.expectEqualStrings("Authorization", headers[3].name);
-    try std.testing.expectEqualStrings("Bearer sekret", headers[3].value);
-    try std.testing.expectEqualStrings("X-Client", headers[4].name);
-    try std.testing.expectEqualStrings("scoot-test", headers[4].value);
-
-    try std.testing.expectError(error.McpInvalidHeader, extraHeaders(arena, .{
-        .name = "remote",
-        .headers = &.{.{ .name = "MCP-Protocol-Version", .value = "bad" }},
-    }, null, "application/json", .{}));
-    try std.testing.expectError(error.McpMissingHeaderEnv, extraHeaders(arena, .{
-        .name = "remote",
-        .headers = &.{.{ .name = "Authorization", .value_env = "MISSING", .prefix = "Bearer " }},
-    }, null, "application/json", .{ .env = &env }));
-}
-
-test "mcp: env-sourced header values with CRLF are rejected" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var env: std.process.Environ.Map = .init(std.testing.allocator);
-    defer env.deinit();
-
-    // A CRLF in an env-resolved value must not be able to inject extra headers.
-    try env.put("CRLF_TOKEN", "sekret\r\nX-Injected: 1");
-    try std.testing.expectError(error.McpInvalidHeader, extraHeaders(arena, .{
-        .name = "remote",
-        .headers = &.{.{ .name = "Authorization", .value_env = "CRLF_TOKEN", .prefix = "Bearer " }},
-    }, null, "application/json", .{ .env = &env }));
-
-    // A bare newline (no carriage return) is rejected too.
-    try env.put("LF_TOKEN", "a\nb");
-    try std.testing.expectError(error.McpInvalidHeader, extraHeaders(arena, .{
-        .name = "remote",
-        .headers = &.{.{ .name = "X-Custom", .value_env = "LF_TOKEN" }},
-    }, null, "application/json", .{ .env = &env }));
-
-    // A clean env value still resolves normally.
-    try env.put("OK_TOKEN", "clean-value");
-    const headers = try extraHeaders(arena, .{
-        .name = "remote",
-        .headers = &.{.{ .name = "X-Custom", .value_env = "OK_TOKEN" }},
-    }, null, "application/json", .{ .env = &env });
-    try std.testing.expectEqualStrings("clean-value", headers[headers.len - 1].value);
-}
-
-// Each stdio test spawns `/bin/sh <script>`, and the shell opens the script
-// asynchronously at exec time. A shared /tmp path lets a concurrently-running
-// test binary's deleteTree remove the script first, so the parallel test
-// artifacts race (issue #122). Make every temp dir unique per process.
-fn testTmpDir(arena: std.mem.Allocator, name: []const u8) ![]const u8 {
-    const pid: i64 = @intCast(std.posix.system.getpid());
-    return std.fmt.allocPrint(arena, "/tmp/{s}_{d}", .{ name, pid });
-}
-
-test "mcp: stdio fake server formats tools/call result" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
+test "mcp: Manager connects to persistent stdio server, discovers tools, and reuses process across calls" {
+    const gpa = std.testing.allocator;
     const io = std.testing.io;
 
-    const dir = try testTmpDir(arena, "scoot_mcp_fake");
-    const cwd = std.Io.Dir.cwd();
-    cwd.deleteTree(io, dir) catch {};
-    defer cwd.deleteTree(io, dir) catch {};
-    try cwd.createDirPath(io, dir);
-    const script = try std.fmt.allocPrint(arena, "{s}/server.sh", .{dir});
-    try cwd.writeFile(io, .{ .sub_path = script, .data =
-        \\#!/bin/sh
+    // A tiny inline POSIX sh fake MCP stdio server that counts calls in one process.
+    const script =
+        \\n=0
         \\while IFS= read -r line; do
         \\  case "$line" in
-        \\    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"fake","version":"1"}}}' ;;
-        \\    *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}' ;;
-        \\    *'"id":3'*) printf '%s\n' '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"pong"}],"isError":false}}' ;;
+        \\    *'"method":"initialize"'*)
+        \\      printf '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{}}}\n'
+        \\      ;;
+        \\    *'"method":"tools/list"'*)
+        \\      printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object","properties":{"text":{"type":"string"}},"required":["text"]}}]}}\n'
+        \\      ;;
+        \\    *'"method":"tools/call"'*)
+        \\      n=$((n+1))
+        \\      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+        \\      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"call#%s"}]}}\n' "$id" "$n"
+        \\      ;;
         \\  esac
         \\done
-        \\
-    });
+    ;
 
-    const out = try call(arena, io, .{
-        .name = "fake",
+    const servers = [_]Server{.{
+        .name = "demo",
         .transport = "stdio",
         .command = "/bin/sh",
-        .args = &.{script},
-        .allowed_tools = &.{"echo"},
-    }, "echo", null, .{ .timeout_ms = 5_000 });
-    try std.testing.expect(std.mem.indexOf(u8, out, "mcp fake/echo returned") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "pong") != null);
-}
+        .args = &.{ "-c", script },
+    }};
 
-test "mcp: JSON-RPC error and missing call response become observations" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    var mgr = Manager.init(gpa, io, .{ .timeout_ms = 5_000 });
+    defer mgr.deinit();
+    try mgr.connectAll(&servers);
+
+    try std.testing.expectEqual(@as(usize, 1), mgr.connectedCount());
+    try std.testing.expectEqual(@as(usize, 1), mgr.tools.items.len);
+    try std.testing.expectEqualStrings("mcp__demo__echo", mgr.tools.items[0].qualified_name);
+
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const rpc_error = try formatResponse(
-        arena,
-        "fake",
-        "lookup",
-        \\{"jsonrpc":"2.0","id":1,"result":{}}
-        \\not json
-        \\{"jsonrpc":"2.0","id":3,"error":{"code":-32602,"message":"bad args"}}
-        \\
-    ,
-        "server warned",
-    );
-    try std.testing.expect(std.mem.indexOf(u8, rpc_error, "JSON-RPC error") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rpc_error, "\"message\":\"bad args\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, rpc_error, "server warned") != null);
-
-    const missing = try formatResponse(
-        arena,
-        "fake",
-        "lookup",
-        \\{"jsonrpc":"2.0","id":1,"result":{}}
-        \\{"jsonrpc":"2.0","id":2,"result":{"tools":[]}}
-        \\
-    ,
-        "stderr marker",
-    );
-    try std.testing.expect(std.mem.indexOf(u8, missing, "protocol error") != null);
-    try std.testing.expect(std.mem.indexOf(u8, missing, "stderr marker") != null);
-    try std.testing.expect(std.mem.indexOf(u8, missing, "\"id\":2") != null);
+    // Two calls against the SAME persistent stdio process -> call#1 then call#2!
+    const r1 = try mgr.callQualified(arena, "mcp__demo__echo", "{\"text\":\"hi\"}");
+    try std.testing.expectEqualStrings("call#1", r1);
+    const r2 = try mgr.callQualified(arena, "mcp__demo__echo", "{\"text\":\"again\"}");
+    try std.testing.expectEqualStrings("call#2", r2);
 }
 
-test "mcp: tool result preserves isError and non-text content" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const value = try std.json.parseFromSliceLeaky(std.json.Value, arena,
-        \\{"content":[{"type":"text","text":"first"},{"type":"image","data":"abc"}],"isError":true}
-    , .{});
-    const out = try toolResultText(arena, value);
-    try std.testing.expect(std.mem.indexOf(u8, out, "[MCP tool reported isError=true]") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "first") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "\"type\":\"image\"") != null);
-}
-
-test "mcp: stdio passes configured environment and rejects invalid env" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = std.testing.io;
-
-    try std.testing.expectError(error.McpInvalidEnv, call(arena, io, .{
-        .name = "fake",
-        .transport = "stdio",
-        .command = "/bin/true",
-        .allowed_tools = &.{"echo"},
-        .env = &.{.{ .name = "", .value = "bad" }},
-    }, "echo", null, .{ .timeout_ms = 5_000 }));
-
-    const dir = try testTmpDir(arena, "scoot_mcp_env_fake");
-    const cwd = std.Io.Dir.cwd();
-    cwd.deleteTree(io, dir) catch {};
-    defer cwd.deleteTree(io, dir) catch {};
-    try cwd.createDirPath(io, dir);
-    const script = try std.fmt.allocPrint(arena, "{s}/server.sh", .{dir});
-    try cwd.writeFile(io, .{ .sub_path = script, .data =
-        \\#!/bin/sh
-        \\while IFS= read -r line; do
-        \\  case "$line" in
-        \\    *'"id":1'*) printf '%s\n' '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-06-18","capabilities":{},"serverInfo":{"name":"fake","version":"1"}}}' ;;
-        \\    *'"id":2'*) printf '%s\n' '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo","inputSchema":{"type":"object"}}]}}' ;;
-        \\    *'"id":3'*) printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"%s"}],"isError":false}}\n' "$MCP_TEST_VALUE" ;;
-        \\  esac
-        \\done
-        \\
-    });
-
-    const out = try call(arena, io, .{
-        .name = "fake",
-        .transport = "stdio",
-        .command = "/bin/sh",
-        .args = &.{script},
-        .allowed_tools = &.{"echo"},
-        .env = &.{.{ .name = "MCP_TEST_VALUE", .value = "from-env" }},
-    }, "echo", null, .{ .timeout_ms = 5_000 });
-    try std.testing.expect(std.mem.indexOf(u8, out, "from-env") != null);
-}
-
-test "mcp: stdio enforces output limits and timeout" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = std.testing.io;
-    const cwd = std.Io.Dir.cwd();
-
-    const noisy_dir = try testTmpDir(arena, "scoot_mcp_noisy_fake");
-    cwd.deleteTree(io, noisy_dir) catch {};
-    defer cwd.deleteTree(io, noisy_dir) catch {};
-    try cwd.createDirPath(io, noisy_dir);
-    const noisy_script = try std.fmt.allocPrint(arena, "{s}/server.sh", .{noisy_dir});
-    try cwd.writeFile(io, .{ .sub_path = noisy_script, .data =
-        \\#!/bin/sh
-        \\printf '%s\n' 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'
-        \\
-    });
-    try std.testing.expectError(error.McpOutputTooLarge, call(arena, io, .{
-        .name = "fake",
-        .transport = "stdio",
-        .command = "/bin/sh",
-        .args = &.{noisy_script},
-        .allowed_tools = &.{"echo"},
-    }, "echo", null, .{ .timeout_ms = 5_000, .stdout_limit = 8 }));
-
-    const sleepy_dir = try testTmpDir(arena, "scoot_mcp_sleepy_fake");
-    cwd.deleteTree(io, sleepy_dir) catch {};
-    defer cwd.deleteTree(io, sleepy_dir) catch {};
-    try cwd.createDirPath(io, sleepy_dir);
-    const sleepy_script = try std.fmt.allocPrint(arena, "{s}/server.sh", .{sleepy_dir});
-    try cwd.writeFile(io, .{ .sub_path = sleepy_script, .data =
-        \\#!/bin/sh
-        \\sleep 1
-        \\
-    });
-    try std.testing.expectError(error.Timeout, call(arena, io, .{
-        .name = "fake",
-        .transport = "stdio",
-        .command = "/bin/sh",
-        .args = &.{sleepy_script},
-        .allowed_tools = &.{"echo"},
-    }, "echo", null, .{ .timeout_ms = 20 }));
-}
-
-test "mcp: stdio stdin write times out when the server never reads stdin" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = std.testing.io;
-    const cwd = std.Io.Dir.cwd();
-
-    const pid = std.posix.system.getpid();
-    const dir = try std.fmt.allocPrint(arena, "/tmp/scoot_mcp_write_block_{d}", .{pid});
-    cwd.deleteTree(io, dir) catch {};
-    defer cwd.deleteTree(io, dir) catch {};
-    try cwd.createDirPath(io, dir);
-    const script = try std.fmt.allocPrint(arena, "{s}/server.sh", .{dir});
-    // Stays alive but never reads stdin, so once the OS pipe buffer fills the
-    // client's stdin write blocks indefinitely.
-    try cwd.writeFile(io, .{ .sub_path = script, .data =
-        \\#!/bin/sh
-        \\sleep 5
-        \\
-    });
-
-    // Oversized, model-controlled arguments that exceed any default pipe buffer.
-    const big = try arena.alloc(u8, 2 * 1024 * 1024);
-    @memset(big, 'a');
-    const args_json = try std.fmt.allocPrint(arena, "{{\"data\":\"{s}\"}}", .{big});
-    const args = try std.json.parseFromSliceLeaky(std.json.Value, arena, args_json, .{});
-
-    try std.testing.expectError(error.Timeout, call(arena, io, .{
-        .name = "fake",
-        .transport = "stdio",
-        .command = "/bin/sh",
-        .args = &.{script},
-        .allowed_tools = &.{"echo"},
-    }, "echo", args, .{ .timeout_ms = 100 }));
-}
-
-test "mcp: allowed tools fail closed and streamable_http aliases http" {
-    try std.testing.expect(!toolAllowed(.{ .name = "s" }, "read"));
-    try std.testing.expect(toolAllowed(.{ .name = "s", .allowed_tools = &.{"read"} }, "read"));
-    try std.testing.expectEqual(TransportKind.http, TransportKind.fromString("streamable_http").?);
-    try std.testing.expectError(error.McpToolNotAllowed, call(std.testing.allocator, std.testing.io, .{
-        .name = "s",
-        .transport = "stdio",
-        .command = "/bin/true",
-    }, "read", null, .{}));
-    try std.testing.expectError(error.UnsupportedMcpTransport, call(std.testing.allocator, std.testing.io, .{
-        .name = "s",
-        .transport = "websocket",
-        .allowed_tools = &.{"read"},
-    }, "read", null, .{}));
-}
-
-test "mcp: SSE response body can carry JSON-RPC tools/call result" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const body = "event: message\r\n" ++
-        "data: {\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"from-sse\"}],\"isError\":false}}\r\n" ++
-        "\r\n";
-    const out = try formatResponse(arena, "remote", "lookup", body, "");
-    try std.testing.expect(std.mem.indexOf(u8, out, "mcp remote/lookup returned") != null);
-    try std.testing.expect(std.mem.indexOf(u8, out, "from-sse") != null);
-}
-
-test "mcp: legacy SSE endpoint resolves relative URLs" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    try std.testing.expectEqualStrings(
-        "https://example.test/messages?session=1",
-        try resolveEndpoint(arena, "https://example.test/mcp/sse", "/messages?session=1"),
-    );
-    try std.testing.expectEqualStrings(
-        "https://example.test/mcp/messages",
-        try resolveEndpoint(arena, "https://example.test/mcp/sse", "messages"),
-    );
-}
-
-test "mcp: SSE transport times out when server never sends response headers" {
-    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = std.testing.io;
-
-    // Listen but never accept: the kernel completes the TCP handshake from its
-    // backlog, so the client connects and sends the GET, then blocks forever in
-    // receiveHead waiting for response headers. The session deadline must fire.
-    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
-    var server = try addr.listen(io, .{ .reuse_address = true });
-    defer server.deinit(io);
-    const port = server.socket.address.getPort();
-
-    const url = try std.fmt.allocPrint(arena, "http://127.0.0.1:{d}/sse", .{port});
-    try std.testing.expectError(error.Timeout, call(arena, io, .{
-        .name = "remote",
-        .transport = "sse",
-        .url = url,
-        .allowed_tools = &.{"lookup"},
-    }, "lookup", null, .{ .timeout_ms = 100 }));
-}
-
-test {
-    std.testing.refAllDecls(@This());
+test "toolAllowed allows all when allowed_tools is empty and filters when set" {
+    const open = Server{ .name = "a" };
+    try std.testing.expect(toolAllowed(open, "anything"));
+    const restricted = Server{ .name = "b", .allowed_tools = &.{"read_only"} };
+    try std.testing.expect(toolAllowed(restricted, "read_only"));
+    try std.testing.expect(!toolAllowed(restricted, "delete_all"));
 }

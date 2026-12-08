@@ -39,6 +39,8 @@ pub const Options = struct {
     ca_file: ?[]const u8 = null,
     /// Reported response-body byte limit; larger bodies are truncated.
     max_body: usize = 1 << 20,
+    /// Optional extra HTTP headers (e.g. Authorization resolved from Vault).
+    extra_headers: []const std.http.Header = &.{},
 };
 
 /// Performs one HTTP(S) request with hard timeout. Failures and timeouts are
@@ -106,12 +108,13 @@ fn doFetch(
         .method = httpMethod(method),
         .payload = body,
         .headers = .{ .content_type = if (body != null) .{ .override = "application/json" } else .default },
+        .extra_headers = opts.extra_headers,
         .response_writer = &resp.writer,
     }) catch |e| return .{ .err = @errorName(e) };
 
     var out = resp.writer.buffered();
     if (out.len > opts.max_body) out = out[0..opts.max_body];
-    return .{ .status = @intFromEnum(result.status), .body = out };
+    return .{ .status = @backingInt(result.status), .body = out };
 }
 
 /// Race sleeper: returns after timeout_ms, or silently returns early on cancel.

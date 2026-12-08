@@ -1,196 +1,38 @@
-# AGENT.md
+# Scoot Engineering Guide
 
-Engineering guidance for AI agents and contributors working in this repository.
+Concise map and guardrails for contributors and coding agents working on Scoot.
 
-Read this file before making changes. Then read the roadmap:
+## Core Principles
 
-- English: [docs/ROADMAP.md](docs/ROADMAP.md)
-- Chinese: [docs/ROADMAP.zh.md](docs/ROADMAP.zh.md)
+1. **Pragmatic local-first UX**: Scoot must be immediately pleasant to run in any terminal, SSH box, NAS, or container. Do not add speculative security bureaucracy that blocks ordinary workflows.
+2. **Hard binary budget**: Stripped `ReleaseSmall` pure-static Linux binaries (`x86_64-linux-musl` and `aarch64-linux-musl`) **must stay <= 1 MiB (1,048,576 bytes)** with zero external runtime dependencies.
+3. **Zig 0.17+ stdlib only**: Prefer Zig standard library primitives (`std.http.Client`, `std.crypto`, `std.posix`, `std.Io`) over heavy external dependencies.
+4. **Native OpenAI Chat Completions + Tool Calling**: Speak `/v1/chat/completions` with native `tools`/`tool_calls` and SSE streaming (`reasoning_content` + `content`).
+5. **Secrets stay out of plaintext config and logs**: Store credentials in the encrypted Vault (`src/vault.zig`) and reference by name (`vault:<name>` / `value_vault`); redact resolved values before writing audit logs or tool observations.
 
-The roadmap is the source of product intent and non-goals. This file is the implementation handbook.
+## Code Map
 
-## Documentation Language Policy
-
-All project documentation updates must be synchronized in both English and Chinese.
-
-- Root documentation is English by default.
-- Chinese project documentation lives under `docs/` with `.zh.md` suffixes.
-- Code comments, code strings, and test descriptions default to English.
-- Future GitHub issues and pull requests default to English.
-- If you update `AGENT.md`, update [docs/AGENT.zh.md](docs/AGENT.zh.md).
-- If you update `README.md`, update [docs/README.zh.md](docs/README.zh.md).
-- If you update [docs/ROADMAP.md](docs/ROADMAP.md), update [docs/ROADMAP.zh.md](docs/ROADMAP.zh.md).
-- mdBook content under `book/en` and `book/zh` must stay consistent enough that navigation, scope, commands, and safety rules match across languages.
-
-## One-Line Project Positioning
-
-Scoot is a lightweight AI agent daemon and CLI written in pure Zig 0.16+. It is local-first, defensive, auditable, and intentionally small. Its core loop is ReACT: a model emits structured steps, Scoot validates them, applies execution policy, runs built-in tools, records audit events, and feeds observations back until a final answer is produced.
-
-The project already has the core pillars in place:
-
-- ReACT execution for `scoot -e` and the default REPL.
-- Built-in actions/tools: `bash`, `file_read`, `file_write`, `file_edit`, `grep`, `glob`, `outline`, `http_request`, `skill`, `recall`, bounded read-only `parallel`, `mcp_call`, and `wasm_tool`.
-- Execution policy: `guarded`, `readonly`, and `unrestricted`.
-- Local skill discovery with progressive disclosure.
-- Scheduled unattended jobs with effective `readonly` mode by default.
-- Local config, sessions, audit logs, and secret loading from env/file/command.
+- `build.zig` / `build.zig.zon` — Zig 0.17 build graph (`scoot` exe, `scoot` public lib, `test` step; auto-strip in `ReleaseSmall`, static linkage for `*-linux-musl`).
+- `src/main.zig` — CLI arg parser, one-shot/piped execution, TUI/REPL launcher, `vault`, `mcp`, `skills`, `sessions`, `schedule`, `daemon`, `serve`.
+- `src/tui.zig` — Pure-Zig raw-mode full-screen TUI (`termios` + ANSI, CJK wrapping, streaming viewport, inline `[y]/[a]/[n]` confirmation, masked `/vault set` editor).
+- `src/agent.zig` — Native tool-calling agent loop, built-in + discovered MCP tool dispatch, confirmation hook, context compaction, and `vault:<name>` HTTP interpolation.
+- `src/llm.zig` — OpenAI-compatible `/v1/chat/completions` client with SSE streaming (`delta.reasoning_content`, `delta.content`, chunked `delta.tool_calls`) and non-streaming fallback.
+- `src/vault.zig` — Local `XChaCha20-Poly1305` AEAD encrypted secret vault (machine-local `0600` keyfile or PBKDF2-HMAC-SHA256 passphrase via `SCOOT_VAULT_PASSPHRASE`).
+- `src/config.zig` / `src/toml.zig` / `src/paths.zig` / `src/secret.zig` — Config loading, env overrides, `~/.scoot` paths, and token resolution.
+- `src/policy.zig` — Execution guardrails (`confirm`, `guarded`, `readonly`, `unrestricted`/`yolo`).
+- `src/session.zig` / `src/compressor.zig` / `src/audit.zig` / `src/obs.zig` — JSONL session persistence/resume, tool-pair-safe compaction, audit logging, and token truncation.
+- `src/skill.zig` — `SKILL.md` discovery and progressive loading (`~/.agents/skills`, `.agents/skills`, `~/.scoot/skills`).
+- `src/tools/` — Built-in tools: `bash.zig`, `file.zig` (`read`, auto-`mkdir` `write`, `edit`), `search.zig` (recursive directory `grep` + `glob`), `http.zig`, `outline.zig`, `mcp.zig` (persistent stdio/HTTP `McpManager` with `tools/list` discovery), `proc.zig`.
+- `src/schedule.zig` / `src/daemon.zig` — Periodic/cron scheduling and foreground daemon state.
+- `src/root.zig` / `src/api.zig` — Narrow stable Zig embedding facade.
+- `eval/run.py` / `eval/mcp_fixture.py` — Hermetic end-to-end automated evaluation harness.
 
 ## Common Commands
 
 ```sh
-zig build
-zig build run -- --version
-zig build test
-zig build -Doptimize=ReleaseSmall
-zig build -Doptimize=ReleaseSafe
+zig build test                                                # Unit tests
+zig build -Doptimize=ReleaseSmall                             # Native stripped build (<1 MB)
+zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl  # Pure-static Linux x86_64 (<1 MB)
+make eval                                                     # Full 11-case E2E + size gate
+python3 eval/run.py --skip-static                             # Fast live E2E loop
 ```
-
-After changing any `.zig` file, run at least:
-
-```sh
-zig build
-zig build test
-```
-
-## Local CI and git hooks
-
-Mirror the GitHub Actions `zig` job locally (format check, Debug build, tests,
-ReleaseSafe build, and `--version` smoke) before opening a pull request:
-
-```sh
-make ci          # or: ./scripts/local-ci.sh
-```
-
-Enable the versioned pre-push hook once per clone so `git push` runs local CI
-first (it is not auto-installed, by git design):
-
-```sh
-make hooks       # sets core.hooksPath=.githooks
-```
-
-Bypassing local CI with `git push --no-verify` or `SKIP_LOCAL_CI=1 git push`
-is an exception, not a convenience path. Use it only for documented CI
-infrastructure failure, docs-only changes with mdBook checked separately, or an
-already-run equivalent validation path. Record the reason and substitute
-validation in the PR or handoff. `LOCAL_CI_CROSS=1` and `LOCAL_CI_DOCS=1` add
-the cross-compile and mdBook jobs.
-
-For documentation:
-
-```sh
-mdbook build book/en
-mdbook build book/zh
-mkdir -p site
-cp book/site-index.html site/index.html
-```
-
-## Code Map
-
-| Path | Responsibility |
-| --- | --- |
-| `src/main.zig` | CLI entrypoint: argument parsing, setup/config/doctor commands, REPL, one-shot eval, skills, schedule, daemon, serve |
-| `src/root.zig` | Stable public package root: narrow embedding API facade only |
-| `src/internal.zig` | Internal module root for CLI/repository tests; export private subsystems here |
-| `src/api.zig` | Stable embedding lifecycle facade: `Runtime`, `Options`, `start`, `run`, `stop` |
-| `src/paths.zig` | Runtime directory resolution: `~/.scoot` or `SCOOT_HOME` |
-| `src/config.zig` | Structured config: backend, agent, tools, skills, MCP, audit, schedule |
-| `src/toml.zig` | Zero-dependency TOML subset parser |
-| `src/secret.zig` | Secret loading from env, 0600 token file, or credential command |
-| `src/llm.zig` | OpenAI-compatible Responses API (`/v1/responses`) client with strict JSON schema output |
-| `src/jsonio.zig` | Shared JSON string escaping |
-| `src/regex.zig` | Local Thompson-NFA regex engine: linear-time and ReDoS-immune; backs `grep` |
-| `src/skill.zig` | Skill discovery, review metadata, packaging, and progressive disclosure |
-| `src/session.zig` | Short-term session message storage and JSONL persistence |
-| `src/compressor.zig` | Context compaction strategies and external compressor plugin boundary |
-| `src/obs.zig` | Observation optimizer: token-budgeted shrinking of tool output before it enters session history |
-| `src/agent.zig` | ReACT loop, action parsing, policy gates, tool execution, observation feedback |
-| `src/daemon.zig` | Foreground daemon lifecycle state, pid handling, and stop/status helpers |
-| `src/schedule.zig` | `every`, `at`, and 5-field UTC `cron` schedule triggers |
-| `src/audit.zig` | JSONL audit events |
-| `src/policy.zig` | Execution policy gate and path/network guardrails |
-| `src/policy_hook.zig` | Opt-in external PreToolUse policy hook consulted after built-in checks (tighten-only, fail-closed) |
-| `src/audit_hook.zig` | Opt-in external PostToolUse audit/observability hook fired after an action (purely observational, never gates) |
-| `src/tools/*.zig` | Built-in tools, MCP client, Wasm runner shim, and execution sandbox |
-| `src/wasm_*.zig` | Optional standalone `scoot-wasm` host/engine support; not linked into the core binary unless requested |
-| `src/edge_main.zig` | Optional standalone `scoot-edge` fleet companion; disabled by default and not linked into the core binary |
-| `build.zig`, `build.zig.zon` | Zig build graph and package manifest |
-
-When adding an internal subsystem, add a file under `src/` and export it from `src/internal.zig` with `pub const name = @import("name.zig");` so it participates in the internal test graph. Do **not** export private subsystems from `src/root.zig`: that file is the stable public embedding API and has a whitelist test. Expanding it requires an explicit API-boundary decision and matching documentation.
-
-## Zig 0.16 Habits
-
-This repository targets Zig 0.16+. Do not copy old 0.11-0.14 idioms.
-
-- Entrypoint: `pub fn main(init: std.process.Init) !void`.
-- Process allocator: `const arena = init.arena.allocator();`.
-- Args: `const args = try init.minimal.args.toSlice(arena);`.
-- I/O uses `init.io`; pass `std.Io` explicitly into filesystem and process helpers.
-- `std.ArrayList(T)` is unmanaged: initialize with `.empty`, and pass the allocator to methods.
-- Environment variables come from `init.environ_map.get("KEY")`.
-- Each module should include `test { std.testing.refAllDecls(@This()); }`.
-
-## Memory Discipline
-
-Long-running stability matters more than feature count.
-
-- Use per-turn arenas for temporary ReACT work.
-- Keep session history in a longer-lived backing allocator.
-- Do not allocate per-turn JSON, request, or response scratch data in long-lived storage.
-- Add explicit `deinit` only where ownership is not naturally process-scoped or arena-scoped.
-
-## Runtime, Config, Secrets, And Skills
-
-- Runtime state belongs under `~/.scoot/`, or under `SCOOT_HOME` when overridden.
-- Config files are `config.toml` first, `config.json` second.
-- Never add inline plaintext API keys to config.
-- Secret priority is env, then 0600 token file, then credential command.
-- Skill directories contain `SKILL.md` with front matter. Discovery reads only name and description; full instructions are loaded only when relevant. Search order: optional `<cwd>/.agents/skills` (`skills.include_project_skills=true`, default off) > optional `~/.agents/skills` (`skills.include_agents_skills=true`) > `~/.scoot/skills` > configured `extra_paths`. `extra_paths` must point to dedicated skill-root directories only; never point them at `$HOME`, a repository root, `~/.scoot`, runtime `logs/` / `state/`, or any directory that may contain secrets or unrelated project files.
-- Reading a skill's instructions/resources is a native, read-only capability (the `skill` action), confined to the skill directory and audited, and is intentionally not policy-gated — so skills stay usable in `readonly`. Skill *scripts and commands* get no special privileges: they run through the same tool sandbox and policy gates as normal actions.
-- Sessions are short-term memory only. Do not introduce vector databases or long-term semantic memory without first revisiting the roadmap.
-
-## Hard Rules
-
-Changing these boundaries requires an explicit roadmap-level decision.
-
-1. No GUI, web UI, tray app, or desktop app.
-2. Only the OpenAI-compatible Responses API (`/v1/responses`) shape is supported. Do not add Chat Completions or provider-specific protocol glue.
-3. No complex cloud sync. State stays local.
-4. Never execute unvalidated model output.
-5. Do not trade the small single-binary design for feature count.
-6. Every subprocess and network path must have a hard timeout.
-7. Secrets must never be compiled in, committed, printed, or written to audit logs.
-8. Skill *execution* must not bypass the registered tool sandbox. (Reading a skill's instructions/resources is a native read-only capability, confined to the skill directory and audited, and is intentionally outside the policy gate.)
-9. Wasm plugins run in a pure data-transform sandbox. The only channels are stdin (input), stdout/stderr (output), argv (configuration), and the process exit code. The host must not expose filesystem, network/socket, database, environment, clock, or randomness authority; any such import traps. A plugin's output must be a pure function of its (stdin, argv). If a plugin needs a timestamp, seed, or nonce, the host passes it as input bytes — never as an ambient syscall.
-10. Documentation changes must be bilingual.
-
-## Acceptance Matrix (Hard Rules)
-
-The roadmap must contain a Capability Coverage Matrix as its acceptance section: [docs/ROADMAP.md — Acceptance Matrix](docs/ROADMAP.md#acceptance-matrix-capability-coverage-matrix) ([中文](docs/ROADMAP.zh.md#验收矩阵业务能力覆盖矩阵)). The full matrix lives only there; this section states the binding rules.
-
-These are MUST-level requirements, not suggestions:
-
-1. Every top-level capability MUST have at least one happy-path E2E verification.
-2. Every high-risk capability MUST cover at least one failure path.
-3. Every permission-gated capability MUST be verified under at least two roles — in Scoot's model, at least `readonly` plus one of `guarded`/`unrestricted`.
-4. Every state-changing operation MUST verify recovery or rollback after at least one failure.
-5. Adding a top-level capability MUST ship with a matching E2E and a new matrix row; removing one MUST remove its row. A change that skips this is incomplete.
-
-The matrix constrains what must be proven, not which framework or test layout to use. Evidence cells MUST cite real test names or scripts — never invent coverage; record gaps as gaps.
-
-## Extension Workflow
-
-1. Check [docs/ROADMAP.md](docs/ROADMAP.md) before adding capability.
-2. Identify whether the work extends an existing subsystem or needs a new one.
-3. Add focused tests with the smallest behavioral surface that proves the change.
-4. If the change adds or removes a top-level capability, add the matching E2E and update the acceptance matrix in [docs/ROADMAP.md](docs/ROADMAP.md) and [docs/ROADMAP.zh.md](docs/ROADMAP.zh.md) (see "Acceptance Matrix (Hard Rules)").
-5. Validate inputs before executing external effects.
-6. If you added a new internal module, export it from `src/internal.zig`; export from `src/root.zig` only when deliberately changing the stable embedding API.
-7. Run `zig build` and `zig build test`.
-8. Update English and Chinese documentation together.
-
-## Style
-
-- Keep changes scoped. Do not refactor unrelated files.
-- Prefer existing local abstractions over new architecture.
-- Comments, code strings, and test descriptions should default to English; comments explain intent and boundary, not obvious code.
-- If code and docs conflict, runnable code and tests are the immediate source of truth, then docs must be corrected in both languages.

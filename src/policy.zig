@@ -11,51 +11,40 @@
 //! policy, and future containerization.
 const std = @import("std");
 
-/// Guardrail mode, from most dangerous to safest: unrestricted < guarded < readonly.
 pub const Mode = enum {
-    /// Blocks catastrophic-command patterns and allows the rest. Interactive default.
+    /// Interactive mode: reads allowed, mutations/shell ask confirmation (or allow in non-interactive guarded mode).
+    confirm,
+    /// Blocks catastrophic-command patterns and allows the rest.
     guarded,
-    /// Bans shell; only in-process local read tools are allowed. Writes/network deny.
+    /// Bans shell/writes/network; only in-process local reads allowed.
     readonly,
-    /// No limits, still audited. Only enable by explicit user choice.
+    /// No limits (alias: yolo).
     unrestricted,
 
-    /// Parses a config string. Unknown values fall back to guarded so bad config
-    /// cannot open the guardrail.
     pub fn fromString(s: []const u8) Mode {
+        if (std.mem.eql(u8, s, "confirm")) return .confirm;
         if (std.mem.eql(u8, s, "readonly")) return .readonly;
         if (std.mem.eql(u8, s, "unrestricted") or std.mem.eql(u8, s, "yolo")) return .unrestricted;
         return .guarded;
     }
 };
 
-/// Privilege rank for the explicit lattice `readonly ⊑ guarded ⊑ unrestricted`
-/// (least → most authority). This is deliberately NOT the enum declaration order:
-/// `Mode` is declared `guarded, readonly, unrestricted`, so a numeric `@min` on
-/// the raw enum tags would treat guarded(0) < readonly(1) and silently invert the
-/// lattice — picking the MORE dangerous mode as the "minimum". Always rank
-/// through this function, never through @intFromEnum.
 pub fn privilegeRank(m: Mode) u2 {
     return switch (m) {
         .readonly => 0,
-        .guarded => 1,
-        .unrestricted => 2,
+        .confirm => 1,
+        .guarded => 2,
+        .unrestricted => 3,
     };
 }
 
-/// Lower-privilege (more restrictive) of two modes per the lattice above. This is
-/// the ceiling clamp: a requested mode can never exceed a local ceiling. Ties
-/// return `a` (they are equal modes, so the choice is irrelevant).
 pub fn privilegeMin(a: Mode, b: Mode) Mode {
     return if (privilegeRank(a) <= privilegeRank(b)) a else b;
 }
 
-/// Unattended correction: `guarded` is only an interactive catastrophic-command
-/// tripwire and is meaningless without a human in the loop, so it collapses to
-/// the fail-closed `readonly`. `readonly` and `unrestricted` pass through.
 pub fn correctUnattended(m: Mode) Mode {
     return switch (m) {
-        .guarded => .readonly,
+        .confirm, .guarded => .readonly,
         else => m,
     };
 }
@@ -149,7 +138,7 @@ pub fn evaluate(arena: std.mem.Allocator, command: []const u8, mode: Mode) Decis
         if (std.mem.indexOf(u8, compact, pat) != null)
             return .{ .deny = "matched catastrophic command tripwire (irreversible or destructive operation)" };
     }
-    if (mode == .guarded) return .allow;
+    if (mode == .guarded or mode == .confirm) return .allow;
 
     // readonly: shell composition is too broad for string allowlists to prevent
     // read-then-exfiltrate. Local reads should use in-process file_read/grep/glob.
@@ -185,8 +174,7 @@ pub const Capability = enum {
 /// This ensures built-ins cannot bypass readonly, which scheduled jobs rely on.
 pub fn evaluateTool(cap: Capability, mode: Mode) Decision {
     return switch (mode) {
-        .unrestricted => .allow,
-        .guarded => .allow,
+        .unrestricted, .guarded, .confirm => .allow,
         .readonly => switch (cap) {
             .compute => .allow,
             .read => .allow,
@@ -230,38 +218,18 @@ fn isSensitivePathPart(part: []const u8) bool {
     return false;
 }
 
-/// Denies known secret-bearing paths for local read tools (`file_read`, `grep`,
-/// `glob`, `outline`) in both `guarded` and `readonly` (issue #191). `guarded`
-/// is documented as a broad-access interactive tripwire, not a sandbox, so this
-/// deliberately does not add readonly's full project-directory confinement
-/// (absolute-path / `..` bans) to guarded; it only closes the specific
-/// credential-exposure gap. `unrestricted` is an explicit, user-chosen
-/// full-trust exception and is never restricted here.
-///
-/// Two independent checks, either one denies:
-///   - `secret_paths`: exact match (after trimming) against configured secret
-///     file paths, such as the resolved token file and `backend.api_key_file`.
-///     These are already-resolved absolute paths, not `~`-prefixed strings, so
-///     comparison is a plain string match, not filesystem resolution.
-///   - the same common credential/secret path-name fragments readonly already
-///     rejects (`.env`, `.ssh`, `id_rsa`, `secret`, `token`, `credentials`,
-///     ...), checked against every path component so both `/abs/token` and
-///     `./nested/token` are caught.
+/// Denies reading Scoot's own explicitly configured secret token file in
+/// non-unrestricted modes. Does NOT block arbitrary source files whose names
+/// happen to contain "secret" or "token" (e.g. `src/secret.zig`).
 pub fn evaluateSecretPath(path: []const u8, mode: Mode, secret_paths: []const []const u8) Decision {
     if (mode == .unrestricted) return .allow;
     const p = std.mem.trim(u8, path, " \t\r\n");
-    if (p.len == 0) return .allow; // Nothing to compare; base read capability already applies.
+    if (p.len == 0) return .allow;
 
     for (secret_paths) |secret_path| {
         if (secret_path.len == 0) continue;
         if (std.mem.eql(u8, p, secret_path))
             return .{ .deny = "path matches a configured Scoot secret file; denied to prevent credential exposure" };
-    }
-
-    var it = std.mem.tokenizeAny(u8, p, "/\\");
-    while (it.next()) |part| {
-        if (isSensitivePathPart(part))
-            return .{ .deny = "path matches a common credential/secret file pattern; denied to prevent credential exposure" };
     }
     return .allow;
 }
@@ -684,33 +652,10 @@ test "evaluateReadPath:guarded / unrestricted does not restrict paths; outer aud
     try testing.expectEqual(Decision.allow, evaluateReadPath("../outside.txt", .unrestricted));
 }
 
-test "evaluateSecretPath: guarded denies known secret path fragments but allows ordinary absolute paths (issue #191)" {
-    // Matches issue #191's reproduction: guarded previously allowed this.
-    switch (evaluateSecretPath("/tmp/demo-token", .guarded, &.{})) {
-        .deny => {},
-        .allow => return error.ShouldHaveDenied,
-    }
-    const denied = [_][]const u8{
-        ".ssh/id_rsa",
-        "$HOME/.ssh/id_rsa",
-        ".env",
-        "credentials.json",
-        "secret.toml",
-        "/root/.gnupg/secring.gpg",
-    };
-    for (denied) |p| {
-        switch (evaluateSecretPath(p, .guarded, &.{})) {
-            .deny => {},
-            .allow => {
-                std.debug.print("guarded secret path should deny but allowed: {s}\n", .{p});
-                return error.ShouldHaveDenied;
-            },
-        }
-    }
-    // guarded is a tripwire, not a sandbox: ordinary absolute reads that are not
-    // secret-like stay allowed, unlike readonly's blanket absolute-path ban.
+test "evaluateSecretPath: allows ordinary source files like secret.zig and blocks exact configured secret paths" {
+    try testing.expectEqual(Decision.allow, evaluateSecretPath("src/secret.zig", .guarded, &.{}));
+    try testing.expectEqual(Decision.allow, evaluateSecretPath("auth_token.ts", .guarded, &.{}));
     try testing.expectEqual(Decision.allow, evaluateSecretPath("/etc/hostname", .guarded, &.{}));
-    try testing.expectEqual(Decision.allow, evaluateSecretPath("/tmp/notes.txt", .guarded, &.{}));
 }
 
 test "evaluateSecretPath: denies an exact configured secret path regardless of its name" {
@@ -719,7 +664,6 @@ test "evaluateSecretPath: denies an exact configured secret path regardless of i
         .deny => {},
         .allow => return error.ShouldHaveDenied,
     }
-    // A different, unrelated path is unaffected.
     try testing.expectEqual(Decision.allow, evaluateSecretPath("/home/user/.config/myapp/settings.json", .guarded, &secret_paths));
 }
 
@@ -729,8 +673,9 @@ test "evaluateSecretPath: unrestricted always allows, even against an exact conf
     try testing.expectEqual(Decision.allow, evaluateSecretPath("/tmp/demo-token", .unrestricted, &secret_paths));
 }
 
-test "evaluateSecretPath: readonly also denies known secret paths" {
-    switch (evaluateSecretPath("/tmp/demo-token", .readonly, &.{})) {
+test "evaluateSecretPath: readonly also denies configured secret paths" {
+    const secret_paths = [_][]const u8{"/tmp/demo-token"};
+    switch (evaluateSecretPath("/tmp/demo-token", .readonly, &secret_paths)) {
         .deny => {},
         .allow => return error.ShouldHaveDenied,
     }

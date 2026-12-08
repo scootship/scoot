@@ -1,145 +1,86 @@
 # Scoot
 
-[English](../README.md) | 中文
+[English](../README.md) | [中文](README.zh.md)
 
-<p align="center">
-  <img src="assets/scoot-infographic.png" alt="Scoot - 纯 Zig 编写的本地优先 AI Agent 守护进程和 CLI" width="100%">
-</p>
+**用纯 Zig 编写的轻量级本地 AI Agent CLI & TUI——单文件纯静态、小于 1 MB、零外部运行时依赖。**
 
-**Scoot 是一个住在终端里的小而安全的 AI Agent。**
+无需 Node、无需 Python，拷贝单个二进制文件到本机、VPS、NAS 或容器中即可直接对接任意 OpenAI 兼容后端（omlx、Ollama、vLLM、OpenAI、DeepSeek、OpenRouter）。
 
-你给它一个目标，它分步思考、调用本地工具推进任务，并把做过的每一步都记录下来。
-不需要安装应用、不需要云账号、状态不离开你的机器——只有一个二进制和你自己选择的
-模型后端。
+## 核心特性
 
-```sh
-scoot -e "找出本仓库里所有 TODO，并按文件汇总"
-```
-
-## Scoot 有什么不一样
-
-大多数编码 Agent 都是庞大的应用，倾向于信任模型、依赖云端。Scoot 在设计上正好相反。
-
-- **一个极小二进制，无运行时。** 用纯 [Zig](https://ziglang.org) 编写，发布为单个
-  自包含可执行文件。拷到笔记本、NAS、边缘设备或容器里就能跑。
-  （[为什么用 Zig](../book/zh/src/design-philosophy.md)）
-- **默认安全。** Scoot 从不直接执行模型原始输出。每一步都会被校验，每次工具调用都要
-  经过[策略门](../book/zh/src/policy.md)——它可以拦截危险命令，或彻底拒绝写入和网络访问。
-- **完全可审计。** 每条思考、工具调用、观察结果和决策都以纯 JSONL 落盘。事后可以
-  精确复盘 Agent 到底做了什么。
-- **本地优先。** 配置、会话、技能和日志都位于 `~/.scoot`，不会同步到任何你没要求的地方。
-- **自带模型。** 任意 OpenAI 兼容后端均可——本地（Ollama、vLLM）或云端（OpenAI），
-  没有厂商锁定。
-- **无需重编译即可扩展。** 把一个带 `SKILL.md` 的目录放进技能目录，Agent 就能发现并
-  使用它。（[skills](../book/zh/src/skills.md)）
-
-## 工作原理
-
-Scoot 运行一个 [ReACT](../book/zh/src/agent.md) 循环。每一轮，模型返回一个结构化步骤，
-Scoot 校验、执行，再把结果回灌：
-
-```mermaid
-flowchart TD
-    A[你的目标] --> B[模型给出一个步骤]
-    B --> C{合法且被允许?}
-    C -- 否 --> B
-    C -- 是 --> D[执行工具]
-    D --> E[把结果写入审计日志]
-    E --> F{完成?}
-    F -- 否 --> B
-    F -- 是 --> G[最终答案]
-```
-
-模型只能请求一组固定的内建动作——读写文件、搜索代码、执行受控 shell 命令、发起单次
-HTTP 请求、调用技能等。它无法凭空造出绕过策略门的能力。完整列表见
-[内建工具](../book/zh/src/tools.md)。
+- **<1 MB 纯静态单文件**：`ReleaseSmall` 编译产物 macOS arm64 约 879 KB，Linux `x86_64-linux-musl` 纯静态约 925 KB，Linux `aarch64-linux-musl` 纯静态约 833 KB。
+- **内置纯 Zig 全屏 TUI**（`scoot` / `scoot tui`）：基于 POSIX `termios` 与 ANSI 转义零依赖实现，支持 SSE 实时流式输出（含 `reasoning_content` 思考流）、顶栏实时 token/吞吐速度显示、CJK 宽字符换行与滚动、内联单键工具确认（`[y]/[a]/[n]`）及 `/help`、`/clear`、`/model`、`/mode`、`/mcp`、`/vault`、`/usage`、`/skills`、`/sessions`、`/resume`、`/exit`。
+- **顺手的 Unix CLI**：
+  - 直接提问：`scoot "总结当前目录结构"`（免打 `-e`）
+  - 管道输入：`git diff | scoot "写一条简洁的 commit message"`
+  - 会话续聊：`scoot -c "改成英文"` 或 `scoot --resume <id>`
+  - 自动放行：`scoot -y "运行 zig build test 并修复报错"`
+- **现代化 LLM 接入**：原生 OpenAI Chat Completions（`/v1/chat/completions`）+ 原生 `tools` / `tool_calls` + SSE 流式传输，单轮支持多工具调用。
+- **持久化 MCP 客户端**：每个会话连接一次（复用 stdio 子进程与 Streamable HTTP `Mcp-Session-Id`），自动执行 `tools/list` 发现工具并以 `mcp__<server>__<tool>` 原生暴露给模型；可用 `scoot mcp` 实时排查连接与工具列表。
+- **本地加密保险库（Vault）**：使用 `XChaCha20-Poly1305` AEAD 加密存储机密于 `~/.scoot/vault.enc`（默认自动生成本机 `0600` 密钥文件，设置 `SCOOT_VAULT_PASSPHRASE` 时自动切换 PBKDF2-HMAC-SHA256 口令派生）。支持 CLI 隐藏回显输入（`scoot vault set <name>`）、管道写入以及 TUI 掩码输入（`/vault set <name>`），在 `config.toml`、MCP 环境变量/请求头及 `http_request` 工具中均可通过 `vault:<name>` 或 `value_vault` 按名引用，并自动脱敏审计日志。
+- **实用内置工具集**：`bash`（保留业务 CLI 环境变量，仅剥离 Scoot 自身 `api_key_env`）、`file_read`（带 1-based 行号）、`file_write`（自动创建父目录）、`file_edit`、`grep`（支持目录递归与单文件）、`glob`、`outline`、`http_request`、`skill`（默认自动加载 `~/.agents/skills` 与 `.agents/skills`）、`recall`。
 
 ## 快速开始
 
-**1. 安装。** 一行命令安装适合你平台的 latest release：
-
 ```sh
-curl -fsSL https://raw.githubusercontent.com/scootship/scoot/main/install.sh | sh
+# 编译（需要 Zig 0.17+）
+zig build -Doptimize=ReleaseSmall
+
+# 编译 Linux x86_64 纯静态单文件（<1 MB）
+zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl
+
+# 生成默认配置 ~/.scoot/config.toml
+./zig-out/bin/scoot setup
+
+# 启动全屏 TUI
+./zig-out/bin/scoot
+
+# 单次提问、管道输入与续聊
+./zig-out/bin/scoot "查找 src/ 下的所有 TODO"
+git diff | ./zig-out/bin/scoot "审查这些改动"
+./zig-out/bin/scoot -c "总结成三条要点"
 ```
 
-macOS 也可以用 Homebrew：
+## 保险库（Vault）用法
 
 ```sh
-brew install scootship/tap/scoot
+# 创建机密（终端隐藏回显输入，或通过管道写入）
+scoot vault set openai_key
+printf '%s' "$GITHUB_TOKEN" | scoot vault set github_token
+
+# 管理机密
+scoot vault list          # 仅列名称
+scoot vault get openai_key
+scoot vault rm github_token
 ```
 
-想用 Docker、apt（scoot、scoot-wasm、scoot-edge 都已发布）、可选的 Wasm host，或从源码编译更小的构建？见
-[安装](../book/zh/src/installation.md)。
+在 `~/.scoot/config.toml` 中按名称引用（完整示例见 [config.example.toml](../config.example.toml)）：
 
-**2. 配置。** 向导会创建 `~/.scoot` 并写好配置：
+```toml
+[backend]
+api_key = "vault:openai_key"       # 或 api_key_vault = "openai_key"
+
+[[mcp.servers]]
+name = "github"
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+env = [{ name = "GITHUB_PERSONAL_ACCESS_TOKEN", value_vault = "github_token" }]
+```
+
+在 TUI 内也可以直接执行 `/vault set <name>` 通过掩码输入框实时录入机密，并在 `http_request` 请求头/URL/Body 中以 `vault:<name>` 引用。
+
+## 测试与自动评估
 
 ```sh
-scoot setup
+# 单元测试
+zig build test
+
+# 全量隔离端到端评估（含 <1 MB 纯静态体积门禁 + 实时 LLM + MCP + Vault + TUI）
+make eval
 ```
 
-它会询问你的模型后端和 API token 来源。所有配置项见
-[配置](../book/zh/src/configuration.md)。
-
-**3. 运行一个目标。**
-
-```sh
-scoot -e "总结这个仓库"   # 单次执行，直接打印答案
-scoot                    # 交互式 REPL
-```
-
-加上 `--trace` 可以实时看到 Agent 的思考与动作。
-
-## 保持安全
-
-Scoot 有三种策略模式。按你对任务的信任程度选择：
-
-| 模式 | 适用场景 | 行为 |
-| --- | --- | --- |
-| `guarded`（默认） | 日常交互工作 | 允许正常工作，拦截灾难性命令 |
-| `readonly` | 不可信或无人值守任务 | 不写入、不 shell、不联网——只读 |
-| `unrestricted` | 你完全信任的任务 | 无限制，但仍全程审计 |
-
-`guarded` 是一道便利的绊线，不是沙箱。无人值守任务会被自动降级为 `readonly`；当你需要
-强隔离时，应再叠加 OS 级隔离。完整威胁模型见
-[执行策略与安全](../book/zh/src/policy.md)。
-
-## 无人值守运行
-
-Scoot 也能作为前台 daemon 按计划运行——适合周期性的只读检查、报告或探针，由 `systemd`
-这类 supervisor 负责保活：
-
-```sh
-scoot daemon run
-```
-
-调度、触发器（`every`、`at`、`cron`）和 daemon 生命周期见
-[调度与守护进程](../book/zh/src/scheduling.md)。
-
-## 文档
-
-完整的双语用户手册是 [`book/`](../book/) 下的 mdBook：
-
-- [安装](../book/zh/src/installation.md) — 构建、安装、Docker、后端
-- [设计理念](../book/zh/src/design-philosophy.md) — 目标、非目标、边界
-- [CLI 参考](../book/zh/src/cli.md) — 每个命令和参数
-- [内建工具](../book/zh/src/tools.md) — Agent 的动作集
-- [执行策略与安全](../book/zh/src/policy.md) — 模式与威胁模型
-- [Skills](../book/zh/src/skills.md) — 编写和使用技能
-- [调度与守护进程](../book/zh/src/scheduling.md) — 无人值守任务
-- [会话与审计](../book/zh/src/sessions.md) — 本地状态格式
-- [嵌入 API](../book/zh/src/embed-api.md) — 稳定的 Zig 包表面
-
-英文章节见 [`book/en/src/`](../book/en/src/)。项目形态与意图见
-[路线图](ROADMAP.zh.md)（[English](ROADMAP.md)）；贡献指南见
-[AGENT.zh.md](AGENT.zh.md)（[English](../AGENT.md)）。
-
-## 质量与验收
-
-每个一级功能都登记在路线图的[验收矩阵](ROADMAP.zh.md#验收矩阵业务能力覆盖矩阵)
-（[English](ROADMAP.md#acceptance-matrix-capability-coverage-matrix)）中，标明其
-Happy Path E2E、失败路径、策略档与失败恢复的覆盖情况。覆盖底线是硬性规定
-（见 [AGENT.zh.md](AGENT.zh.md#验收矩阵硬性规定)）：新增一级业务功能必须同步
-新增对应 E2E 并登记矩阵行，否则变更视为不完整。
+评估套件说明见 [eval/README.md](../eval/README.md)，代码结构与开发约束见 [AGENT.md](../AGENT.md)。
 
 ## 许可证
 

@@ -31,8 +31,119 @@ pub const max_glob_entries: usize = 100_000;
 /// Backtracking step budget for globRec, hard-capping CPU per match and blocking
 /// superlinear pathological patterns such as `*a*a*...*b` (issue #37).
 const glob_match_budget: u64 = 5_000_000;
-/// Heavy directory names skipped by glob traversal; dotfiles are skipped in walk.
-const ignored_dir_names = [_][]const u8{"node_modules"};
+/// Heavy directory names skipped by glob/grep traversal; dotfiles are skipped in walk.
+const ignored_dir_names = [_][]const u8{ "node_modules", "zig-out", "target", "dist", "build", "__pycache__", "vendor" };
+
+pub const FileHit = struct {
+    path: []const u8,
+    line: usize,
+    text: []const u8,
+};
+
+/// Searches either a single file or recursively searches a directory tree.
+/// Skips hidden entries, ignored build/vendor directories, and binary files.
+pub fn grepPath(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    pattern: []const u8,
+    path: []const u8,
+    max_hits: usize,
+) ![]FileHit {
+    var re = try regex.Regex.compile(arena, pattern);
+    var m = try regex.Matcher.init(arena, &re);
+
+    const cwd = std.Io.Dir.cwd();
+    const st = try cwd.statFile(io, path, .{});
+    var results: std.ArrayList(FileHit) = .empty;
+    if (st.kind != .directory) {
+        try grepOneFileInto(arena, io, &m, path, &results, max_hits);
+        return results.toOwnedSlice(arena);
+    }
+    var visited: usize = 0;
+    try walkGrep(arena, io, &m, path, "", 0, &results, max_hits, &visited);
+    return results.toOwnedSlice(arena);
+}
+
+fn walkGrep(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    m: *regex.Matcher,
+    root: []const u8,
+    rel: []const u8,
+    depth: usize,
+    results: *std.ArrayList(FileHit),
+    max_hits: usize,
+    visited: *usize,
+) !void {
+    if (results.items.len >= max_hits or depth > max_glob_depth) return;
+    const here = if (rel.len == 0) root else try std.fs.path.join(arena, &.{ root, rel });
+    var dir = std.Io.Dir.cwd().openDir(io, here, .{ .iterate = true }) catch return;
+    defer dir.close(io);
+
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        if (entry.name.len == 0 or entry.name[0] == '.') continue;
+        visited.* += 1;
+        if (visited.* > max_glob_entries) return;
+        const child_rel = if (rel.len == 0)
+            try arena.dupe(u8, entry.name)
+        else
+            try std.fs.path.join(arena, &.{ rel, entry.name });
+        const full = if (std.mem.eql(u8, root, ".") or root.len == 0)
+            child_rel
+        else
+            try std.fs.path.join(arena, &.{ root, child_rel });
+
+        const kind: std.Io.File.Kind = if (entry.kind == .unknown) blk: {
+            const st = dir.statFile(io, entry.name, .{ .follow_symlinks = false }) catch break :blk .unknown;
+            break :blk st.kind;
+        } else entry.kind;
+
+        if (kind == .directory) {
+            if (!isIgnoredDir(entry.name)) {
+                try walkGrep(arena, io, m, root, child_rel, depth + 1, results, max_hits, visited);
+            }
+        } else if (kind == .file) {
+            grepOneFileInto(arena, io, m, full, results, max_hits) catch {};
+            if (results.items.len >= max_hits) return;
+        }
+    }
+}
+
+fn grepOneFileInto(
+    arena: std.mem.Allocator,
+    io: std.Io,
+    m: *regex.Matcher,
+    path: []const u8,
+    results: *std.ArrayList(FileHit),
+    max_hits: usize,
+) !void {
+    const text = std.Io.Dir.cwd().readFileAlloc(io, path, arena, default_read_limit) catch return;
+    // Skip binary files by checking first 512 bytes for NUL.
+    const probe_len = @min(text.len, 512);
+    if (std.mem.indexOfScalar(u8, text[0..probe_len], 0) != null) return;
+
+    var ln: usize = 1;
+    var start: usize = 0;
+    var idx: usize = 0;
+    while (idx < text.len) : (idx += 1) {
+        if (text[idx] == '\n') {
+            const line = std.mem.trimEnd(u8, text[start..idx], "\r");
+            if (m.matches(line)) {
+                try results.append(arena, .{ .path = path, .line = ln, .text = line });
+                if (results.items.len >= max_hits) return;
+            }
+            start = idx + 1;
+            ln += 1;
+        }
+    }
+    if (start < text.len and results.items.len < max_hits) {
+        const line = std.mem.trimEnd(u8, text[start..], "\r");
+        if (m.matches(line)) {
+            try results.append(arena, .{ .path = path, .line = ln, .text = line });
+        }
+    }
+}
 
 /// Runs line-by-line regex matching over text and returns hits with line numbers.
 /// The pattern is compiled once and the matcher is reused across lines.
@@ -457,8 +568,8 @@ test "globMatch pathological pattern does not time out(issue #37)" {
     // Matchable alignment still succeeds within budget.
     try std.testing.expect(globMatch("*a*a*b", "aaaab"));
     // Overlong pattern is rejected as no-match.
-    const long = "*" ** (max_glob_pattern_len + 1);
-    try std.testing.expect(!globMatch(long, "x"));
+    const long: [max_glob_pattern_len + 1]u8 = @splat('*');
+    try std.testing.expect(!globMatch(&long, "x"));
 }
 
 test "globMatch basic wildcard where * and ? do not cross /" {

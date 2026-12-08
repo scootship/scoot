@@ -142,18 +142,9 @@ fn containsExactName(names: []const []const u8, name: []const u8) bool {
     return false;
 }
 
-/// Builds a subprocess-safe copy of `source`: every variable is kept except
-/// those matching a secret-name pattern (`isSecretEnvName`) or explicitly named
-/// in `extra_names` (typically the configured `backend.api_key_env`, in case a
-/// custom name does not match a generic pattern). The result is allocated from
-/// `arena` and is meant to be handed to `std.process.RunOptions.environ_map`,
-/// which REPLACES rather than merges with the child environment.
-///
-/// This defends Hard Rule 7 (issue #190): a model-triggered bash subprocess
-/// must not receive ambient credential env vars just because the parent Scoot
-/// process happened to have them (e.g. the backend API token). It is
-/// deliberately a denylist, not an allowlist, so ordinary variables such as
-/// PATH/HOME/LANG keep working for legitimate shell commands.
+/// Builds a subprocess-safe copy of `source`: keeps all ordinary user/tool
+/// variables (including GITHUB_TOKEN, AWS_*, CLOUDFLARE_*, etc.) and removes
+/// only the explicitly listed Scoot backend credential names (`extra_names`).
 pub fn scrubEnvForSubprocess(
     arena: std.mem.Allocator,
     source: *const Environ.Map,
@@ -163,7 +154,6 @@ pub fn scrubEnvForSubprocess(
     var it = source.iterator();
     while (it.next()) |entry| {
         const name = entry.key_ptr.*;
-        if (isSecretEnvName(name)) continue;
         if (containsExactName(extra_names, name)) continue;
         try out.put(name, entry.value_ptr.*);
     }
@@ -261,7 +251,7 @@ test "isSecretEnvName: matches common secret patterns case-insensitively and spa
     try std.testing.expect(!isSecretEnvName("SCOOT_LOG_LEVEL"));
 }
 
-test "scrubEnvForSubprocess: drops secret-named and explicit extra vars, keeps the rest" {
+test "scrubEnvForSubprocess: drops only explicit extra vars and keeps user/tool tokens" {
     const gpa = std.testing.allocator;
     var arena_inst = std.heap.ArenaAllocator.init(gpa);
     defer arena_inst.deinit();
@@ -270,16 +260,16 @@ test "scrubEnvForSubprocess: drops secret-named and explicit extra vars, keeps t
     var src: std.process.Environ.Map = .init(gpa);
     defer src.deinit();
     try src.put("PATH", "/usr/bin");
-    try src.put("OPENAI_API_KEY", "sk-should-not-leak");
-    try src.put("CUSTOM_ENV_NAME", "should-not-leak-either");
+    try src.put("GITHUB_TOKEN", "ghp_user_tool");
+    try src.put("OPENAI_API_KEY", "sk-backend-secret");
     try src.put("SCOOT_LOG_LEVEL", "debug");
 
-    var scrubbed = try scrubEnvForSubprocess(arena, &src, &.{"CUSTOM_ENV_NAME"});
+    var scrubbed = try scrubEnvForSubprocess(arena, &src, &.{"OPENAI_API_KEY"});
     try std.testing.expectEqualStrings("/usr/bin", scrubbed.get("PATH").?);
+    try std.testing.expectEqualStrings("ghp_user_tool", scrubbed.get("GITHUB_TOKEN").?);
     try std.testing.expectEqualStrings("debug", scrubbed.get("SCOOT_LOG_LEVEL").?);
     try std.testing.expect(scrubbed.get("OPENAI_API_KEY") == null);
-    try std.testing.expect(scrubbed.get("CUSTOM_ENV_NAME") == null);
-    try std.testing.expectEqual(@as(usize, 2), scrubbed.count());
+    try std.testing.expectEqual(@as(usize, 3), scrubbed.count());
 }
 
 test "collectSecretEnvValues: surfaces values of secret-named and explicit extra vars only (issue #189)" {

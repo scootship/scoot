@@ -25,7 +25,7 @@ step() { printf '\n\033[1;34m==>\033[0m \033[1m%s\033[0m\n' "$*"; }
 fail() { printf '\033[1;31mlocal-ci: %s\033[0m\n' "$*" >&2; exit 1; }
 
 if ! command -v "$ZIG" >/dev/null 2>&1; then
-  fail "zig not found (set ZIG=/path/to/zig or install Zig 0.16.0)"
+  fail "zig not found (set ZIG=/path/to/zig or install Zig 0.17.0)"
 fi
 
 bold "local CI — mirroring the GitHub Actions zig job"
@@ -63,9 +63,9 @@ git archive HEAD | tar -x -C "$clean_tmp"
   "$ZIG" build test
 )
 
-# 5. ReleaseSafe build.
-step "zig build -Doptimize=ReleaseSafe"
-"$ZIG" build -Doptimize=ReleaseSafe
+# 5. ReleaseSmall build.
+step "zig build -Doptimize=ReleaseSmall"
+"$ZIG" build -Doptimize=ReleaseSmall
 
 # 6. CLI smoke — matches CI `zig build run -- --version`.
 step "CLI smoke (--version)"
@@ -74,21 +74,9 @@ step "CLI smoke (--version)"
 # Optional: cross-compile the release targets (CI release-smoke job).
 if [ "${LOCAL_CI_CROSS:-0}" = "1" ]; then
   for target in x86_64-linux-musl aarch64-linux-musl aarch64-macos; do
-    step "cross-compile ReleaseSafe ($target)"
-    "$ZIG" build -Doptimize=ReleaseSafe -Dtarget="$target"
+    step "cross-compile ReleaseSmall ($target)"
+    "$ZIG" build -Doptimize=ReleaseSmall -Dtarget="$target"
   done
-fi
-
-# Optional: build the docs (CI docs job).
-if [ "${LOCAL_CI_DOCS:-0}" = "1" ]; then
-  if command -v mdbook >/dev/null 2>&1; then
-    step "mdbook build book/en"
-    mdbook build book/en
-    step "mdbook build book/zh"
-    mdbook build book/zh
-  else
-    fail "LOCAL_CI_DOCS=1 but mdbook is not installed"
-  fi
 fi
 
 printf '\n\033[1;32mlocal CI passed\033[0m\n'

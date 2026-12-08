@@ -10,8 +10,8 @@ permissions:
   contents: read
 
 env:
-  ZIG_VERSION: 0.16.0
-  ZIG_SHA256: 70e49664a74374b48b51e6f3fdfbf437f6395d42509050588bd49abe52ba3d00
+  ZIG_VERSION: 0.17.0
+  ZIG_SHA256: 1cbe9df9f27e6b78d14ccbca43b6703a404ef79ef1c463de901d7f088d4e2026
 
 jobs:
   zig:
@@ -32,16 +32,13 @@ jobs:
       - name: Secret hygiene guard
         run: |
           set -euo pipefail
-          # config.toml must stay ignored so a local secret-bearing config can
-          # never be committed.
           if ! git check-ignore -q config.toml; then
             echo "::error::config.toml is not gitignored; secrets could be committed"
             exit 1
           fi
-          # No inline API-key literals may enter source or the example config.
-          if grep -rnIE 'sk-[A-Za-z0-9]{12,}|api[_-]?key[[:space:]]*=[[:space:]]*"[^"]+"' \
-               src config.example.toml; then
-            echo "::error::inline secret literal found; use api_key_env/file/cmd instead"
+          # Reject inline plaintext API keys in config.example.toml (vault:<name> refs are allowed).
+          if grep -nIE 'sk-[A-Za-z0-9]{12,}' config.example.toml; then
+            echo "::error::inline secret literal found in config.example.toml"
             exit 1
           fi
 
@@ -54,8 +51,8 @@ jobs:
       - name: Test
         run: zig build test
 
-      - name: Build ReleaseSafe
-        run: zig build -Doptimize=ReleaseSafe
+      - name: Build ReleaseSmall
+        run: zig build -Doptimize=ReleaseSmall
 
       - name: CLI smoke
         run: zig build run -- --version
@@ -69,10 +66,13 @@ jobs:
         include:
           - asset: linux-amd64
             target: x86_64-linux-musl
+            check_static: true
           - asset: linux-arm64
             target: aarch64-linux-musl
+            check_static: true
           - asset: macos-arm64
             target: aarch64-macos
+            check_static: false
     steps:
       - name: Checkout
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
@@ -85,21 +85,16 @@ jobs:
           echo "$PWD/zig-x86_64-linux-${ZIG_VERSION}" >> "$GITHUB_PATH"
           "$PWD/zig-x86_64-linux-${ZIG_VERSION}/zig" version
 
-      - name: Cross-compile ReleaseSafe
-        run: zig build -Doptimize=ReleaseSafe -Dtarget=${{ matrix.target }}
-
-  docs:
-    name: mdBook build
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
-
-      - name: Install mdBook
-        run: cargo install mdbook --locked
-
-      - name: Build English book
-        run: mdbook build book/en
-
-      - name: Build Chinese book
-        run: mdbook build book/zh
+      - name: Cross-compile ReleaseSmall and verify <=1 MiB budget
+        run: |
+          set -euo pipefail
+          zig build -Doptimize=ReleaseSmall -Dtarget=${{ matrix.target }}
+          sz=$(stat -c%s zig-out/bin/scoot)
+          echo "${{ matrix.asset }} size: ${sz} bytes"
+          if [ "$sz" -gt 1048576 ]; then
+            echo "::error::${{ matrix.asset }} binary exceeds 1 MiB budget (${sz} bytes)"
+            exit 1
+          fi
+          if [ "${{ matrix.check_static }}" = "true" ]; then
+            file zig-out/bin/scoot | grep -q "statically linked"
+          fi

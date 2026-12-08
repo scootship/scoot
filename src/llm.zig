@@ -1,101 +1,103 @@
-//! LLM backend adapter for the OpenAI Responses API (`/v1/responses`).
+//! LLM backend adapter for OpenAI-compatible Chat Completions (`/v1/chat/completions`).
 //!
-//! Hard rules implemented here:
-//!   #2 Only the OpenAI Responses protocol. Structured ReACT steps use
-//!      `text.format=json_schema` with `strict:true` when a schema is provided.
-//!      Chat Completions transport was removed (issue #110); a backend that only
-//!      speaks Chat Completions must sit behind a Responses-compatible gateway.
-//!   #4 Never trust model output: every response goes through defensive std.json
-//!      parsing. Bad data returns errors for upper layers to wrap into System
-//!      Error feedback and retry, never panic.
-//! Transport is stateless by default: each call resends the full input, so scoot
-//! keeps local ownership of context (local compaction, audit, recovery). The
-//! model-side storage/chaining mechanics (response ids, `previous_response_id`,
-//! `store`) live in `ModelContext` at this transport boundary and never leak into
-//! agent or tool execution modules.
-//! Memory: all temporary allocations use the per-call arena supplied by the
-//! caller. Returned `content` points into that arena and must be copied to
-//! long-lived storage before the arena is released.
+//! Supports:
+//!   - Native function calling (`tools` / `tool_calls`), including multiple tool calls per turn
+//!   - Real-time SSE streaming (`stream: true`) with live `reasoning_content` and `content` callbacks
+//!   - Automatic fallback parsing when a backend returns non-streaming JSON
+//!   - Hard request deadlines via `std.Io.Select`
+//!   - Works with OpenAI, omlx, Ollama, vLLM, DeepSeek, Qwen, OpenRouter, and compatible gateways
 const std = @import("std");
 const jsonio = @import("jsonio.zig");
 const proc = @import("tools/proc.zig");
 
 pub const Role = enum { system, user, assistant, tool };
-pub const default_timeout_ms: u64 = 120_000;
+pub const default_timeout_ms: u64 = 180_000;
+
+pub const ToolCall = struct {
+    id: []const u8,
+    name: []const u8,
+    arguments: []const u8,
+};
+
+pub const ToolDef = struct {
+    name: []const u8,
+    description: []const u8,
+    /// Raw JSON Schema object string for `function.parameters`.
+    parameters_json: []const u8,
+};
 
 pub const Message = struct {
     role: Role,
     content: []const u8,
+    /// Required when `role == .tool`.
+    tool_call_id: ?[]const u8 = null,
+    /// Present on `.assistant` messages that requested tool executions.
+    tool_calls: []const ToolCall = &.{},
 };
 
-/// Optional parameters for one model API call.
+pub const StreamSink = struct {
+    ctx: *anyopaque,
+    on_reasoning: ?*const fn (*anyopaque, []const u8) void = null,
+    on_content: ?*const fn (*anyopaque, []const u8) void = null,
+
+    pub fn emitReasoning(self: StreamSink, chunk: []const u8) void {
+        if (chunk.len == 0) return;
+        if (self.on_reasoning) |f| f(self.ctx, chunk);
+    }
+
+    pub fn emitContent(self: StreamSink, chunk: []const u8) void {
+        if (chunk.len == 0) return;
+        if (self.on_content) |f| f(self.ctx, chunk);
+    }
+};
+
 pub const ChatOptions = struct {
-    /// JSON Schema object as raw JSON text. Non-null forces structured output.
-    json_schema: ?[]const u8 = null,
-    /// json_schema name required by OpenAI.
-    schema_name: []const u8 = "scoot_output",
-    /// Sampling temperature; null uses backend default.
+    tools: []const ToolDef = &.{},
     temperature: ?f32 = null,
+    stream: bool = true,
+    sink: ?StreamSink = null,
 };
 
-/// Result of one model API call after defensive JSON parsing.
+pub const Usage = struct {
+    prompt_tokens: u64 = 0,
+    completion_tokens: u64 = 0,
+    total_tokens: u64 = 0,
+    cached_tokens: u64 = 0,
+    reasoning_tokens: u64 = 0,
+    tokens_per_sec: f64 = 0,
+    requests: u32 = 0,
+    has_usage: bool = false,
+
+    pub fn add(self: *Usage, other: Usage) void {
+        if (!other.has_usage) return;
+        self.prompt_tokens += other.prompt_tokens;
+        self.completion_tokens += other.completion_tokens;
+        self.total_tokens += other.total_tokens;
+        self.cached_tokens += other.cached_tokens;
+        self.reasoning_tokens += other.reasoning_tokens;
+        if (other.tokens_per_sec > 0) self.tokens_per_sec = other.tokens_per_sec;
+        self.requests += if (other.requests > 0) other.requests else 1;
+        self.has_usage = true;
+    }
+};
+
 pub const Completion = struct {
-    content: []const u8,
+    content: []const u8 = "",
+    reasoning: []const u8 = "",
+    tool_calls: []const ToolCall = &.{},
     finish_reason: []const u8 = "",
-    /// Responses object id (e.g. `resp_...`); empty when absent. Captured to
-    /// enable opt-in `previous_response_id` chaining owned by `ModelContext`.
     id: []const u8 = "",
-};
-
-/// Model-side context owned at the transport boundary (issue #110). It holds the
-/// OpenAI Responses storage/chaining mechanics so they never leak into agent or
-/// tool execution modules.
-///
-/// Default is fully stateless: `store=false` and no `previous_response_id`, so
-/// each call resends the full input and scoot keeps local ownership of context.
-/// `last_response_id` is captured from each response so future opt-in chaining is
-/// possible without shipping a half-working toggle. Tool code never reads this.
-pub const ModelContext = struct {
-    /// Whether to ask the backend to persist the response server-side. Off by
-    /// default to keep model context local and auditable.
-    store: bool = false,
-    /// Explicit chaining pointer. Null (default) means stateless: send the full
-    /// input every turn. Set only by an opt-in chaining policy, never by tools.
-    previous_response_id: ?[]const u8 = null,
-    /// Last response id captured from the backend, kept in a fixed buffer so it
-    /// survives the per-call arena.
-    last_response_id_buf: [128]u8 = undefined,
-    last_response_id_len: usize = 0,
-
-    pub fn lastResponseId(self: *const ModelContext) []const u8 {
-        return self.last_response_id_buf[0..self.last_response_id_len];
-    }
-
-    fn rememberResponseId(self: *ModelContext, id: []const u8) void {
-        const n = @min(id.len, self.last_response_id_buf.len);
-        @memcpy(self.last_response_id_buf[0..n], id[0..n]);
-        self.last_response_id_len = n;
-    }
+    usage: Usage = .{},
 };
 
 pub const Client = struct {
     io: std.Io,
     base_url: []const u8,
     model: []const u8,
-    /// API token. Empty means no Authorization header for local unauthenticated backends.
     api_key: []const u8 = "",
-    /// Hard timeout for one backend request. 0 means use the module default.
     timeout_ms: u64 = default_timeout_ms,
-    /// Absolute custom CA bundle path (PEM); null scans system roots.
     ca_file: ?[]const u8 = null,
-    /// Dynamic extra request-body fields, merged into the top-level body. See
-    /// config.Backend.extra_body. Only objects are accepted; non-objects are
-    /// ignored. Each value is serialized through std.json, so the body stays valid.
     extra_body: ?std.json.Value = null,
-    /// Model-side storage/chaining context (issue #110).
-    model_ctx: ModelContext = .{},
-    /// Last backend failure response summary, stored in a fixed buffer because
-    /// the per-call arena may be gone after errors propagate.
     last_error_status: u16 = 0,
     last_error_body_buf: [2048]u8 = undefined,
     last_error_body_len: usize = 0,
@@ -109,9 +111,8 @@ pub const Client = struct {
         return self.last_error_body_buf[0..self.last_error_body_len];
     }
 
-    /// Performs one OpenAI Responses request and returns defensively parsed output.
-    /// Connection failures, non-2xx statuses, and malformed responses return
-    /// errors instead of panicking; upper layers decide retry or user feedback.
+    /// Sends one Chat Completions request (streaming by default) and returns an
+    /// arena-owned `Completion`.
     pub fn chat(
         self: *Client,
         arena: std.mem.Allocator,
@@ -119,21 +120,13 @@ pub const Client = struct {
         opts: ChatOptions,
     ) !Completion {
         self.clearLastError();
-        const body = try buildRequestBody(
-            arena,
-            self.model,
-            messages,
-            opts,
-            self.extra_body,
-            self.model_ctx.store,
-            self.model_ctx.previous_response_id,
-        );
-        const url = try std.fmt.allocPrint(arena, "{s}/responses", .{self.base_url});
+        const body = try buildRequestBody(arena, self.model, messages, opts, self.extra_body);
+        const trimmed_base = std.mem.trimEnd(u8, self.base_url, "/");
+        const url = try std.fmt.allocPrint(arena, "{s}/chat/completions", .{trimmed_base});
 
         var http_client: std.http.Client = .{ .allocator = arena, .io = self.io };
         defer http_client.deinit();
 
-        // Custom CA: preload bundle and set now to suppress system root scanning.
         if (self.ca_file) |path| {
             const ca_now = std.Io.Clock.real.now(self.io);
             http_client.ca_bundle.addCertsFromFilePathAbsolute(arena, self.io, ca_now, path) catch
@@ -141,44 +134,42 @@ pub const Client = struct {
             http_client.now = ca_now;
         }
 
-        var resp: std.Io.Writer.Allocating = .init(arena);
         const has_key = self.api_key.len > 0;
         const auth: []const u8 = if (has_key)
             try std.fmt.allocPrint(arena, "Bearer {s}", .{self.api_key})
         else
             "";
 
-        const fetched = fetchResponsesWithTimeout(
+        const fetched = executeWithTimeout(
+            arena,
             self.io,
             &http_client,
             url,
             body,
             has_key,
             auth,
-            &resp,
+            opts,
             self.timeout_ms,
         );
+
         if (fetched.timed_out) {
             self.rememberBackendResponse(0, "backend request exceeded hard timeout");
             return error.BackendError;
         }
         if (fetched.err) |e| {
-            self.rememberBackendResponse(0, e);
+            self.rememberBackendResponse(fetched.status, fetched.raw_error orelse e);
             return error.BackendError;
         }
-
         const code = fetched.status;
-        const response_body = fetched.body;
-        if (code < 200 or code >= 300) self.rememberBackendResponse(code, response_body);
-        if (code == 401 or code == 403) return error.Unauthorized;
-        if (code < 200 or code >= 300) return error.BackendError;
-
-        const completion = parseCompletion(arena, response_body) catch |err| {
-            self.rememberBackendResponse(code, response_body);
-            return err;
+        if (code < 200 or code >= 300) {
+            self.rememberBackendResponse(code, fetched.raw_error orelse "");
+            if (code == 401 or code == 403) return error.Unauthorized;
+            return error.BackendError;
+        }
+        return fetched.completion orelse {
+            self.rememberBackendResponse(code, fetched.raw_error orelse "empty completion");
+            return error.MalformedResponse;
         };
-        if (completion.id.len > 0) self.model_ctx.rememberResponseId(completion.id);
-        return completion;
     }
 
     fn clearLastError(self: *Client) void {
@@ -189,37 +180,38 @@ pub const Client = struct {
 
     fn rememberBackendResponse(self: *Client, status: u16, body: []const u8) void {
         self.last_error_status = status;
-        const n = if (body.len > self.last_error_body_buf.len) self.last_error_body_buf.len else body.len;
+        const n = @min(body.len, self.last_error_body_buf.len);
         @memcpy(self.last_error_body_buf[0..n], body[0..n]);
         self.last_error_body_len = n;
         self.last_error_body_truncated = body.len > n;
     }
 };
 
-const FetchResult = struct {
+const FetchOutcome = struct {
     status: u16 = 0,
-    body: []const u8 = "",
+    completion: ?Completion = null,
     timed_out: bool = false,
     err: ?[]const u8 = null,
+    raw_error: ?[]const u8 = null,
 };
 
-fn fetchResponsesWithTimeout(
+fn executeWithTimeout(
+    arena: std.mem.Allocator,
     io: std.Io,
     http_client: *std.http.Client,
     url: []const u8,
-    body: []const u8,
+    body: []u8,
     has_key: bool,
     auth: []const u8,
-    resp: *std.Io.Writer.Allocating,
+    opts: ChatOptions,
     timeout_ms: u64,
-) FetchResult {
+) FetchOutcome {
     const effective_timeout_ms = proc.effectiveTimeoutMs(timeout_ms, default_timeout_ms);
-
-    const Outcome = union(enum) { done: FetchResult, timed_out: void };
+    const Outcome = union(enum) { done: FetchOutcome, timed_out: void };
     var buf: [2]Outcome = undefined;
     var sel = std.Io.Select(Outcome).init(io, &buf);
 
-    sel.concurrent(.done, doFetchResponses, .{ http_client, url, body, has_key, auth, resp }) catch |err| {
+    sel.concurrent(.done, doChatRequest, .{ arena, http_client, url, body, has_key, auth, opts }) catch |err| {
         return .{ .err = @errorName(err) };
     };
     sel.concurrent(.timed_out, sleepDeadline, .{ io, effective_timeout_ms }) catch |err| {
@@ -239,29 +231,85 @@ fn fetchResponsesWithTimeout(
     };
 }
 
-fn doFetchResponses(
+fn doChatRequest(
+    arena: std.mem.Allocator,
     http_client: *std.http.Client,
     url: []const u8,
-    body: []const u8,
+    body: []u8,
     has_key: bool,
     auth: []const u8,
-    resp: *std.Io.Writer.Allocating,
-) FetchResult {
-    const result = http_client.fetch(.{
-        .location = .{ .url = url },
-        .method = .POST,
-        .payload = body,
+    opts: ChatOptions,
+) FetchOutcome {
+    const uri = std.Uri.parse(url) catch |e| return .{ .err = @errorName(e) };
+    const extra_headers: []const std.http.Header = if (opts.stream)
+        &.{.{ .name = "Accept", .value = "text/event-stream, application/json" }}
+    else
+        &.{.{ .name = "Accept", .value = "application/json" }};
+
+    var req = http_client.request(.POST, uri, .{
         .headers = .{
             .content_type = .{ .override = "application/json" },
             .authorization = if (has_key) .{ .override = auth } else .default,
+            .accept_encoding = .omit,
         },
-        .response_writer = &resp.writer,
+        .extra_headers = extra_headers,
     }) catch |e| return .{ .err = @errorName(e) };
+    defer req.deinit();
 
-    return .{
-        .status = @intFromEnum(result.status),
-        .body = resp.writer.buffered(),
-    };
+    req.sendBodyComplete(body) catch |e| return .{ .err = @errorName(e) };
+
+    var redirect_buf: [4096]u8 = undefined;
+    var response = req.receiveHead(&redirect_buf) catch |e| return .{ .err = @errorName(e) };
+
+    const status = @backingInt(response.head.status);
+    const is_sse = if (response.head.content_type) |ct|
+        std.mem.indexOf(u8, ct, "text/event-stream") != null
+    else
+        false;
+
+    var transfer_buf: [8192]u8 = undefined;
+    const reader = response.reader(&transfer_buf);
+
+    if (status < 200 or status >= 300) {
+        const err_body = reader.allocRemaining(arena, .limited(64 * 1024)) catch "";
+        return .{ .status = status, .raw_error = err_body };
+    }
+
+    if (is_sse or opts.stream) {
+        // Peek first non-whitespace byte if content-type wasn't explicitly SSE, so a
+        // server ignoring stream:true and returning JSON still parses seamlessly.
+        if (!is_sse) {
+            const full = reader.allocRemaining(arena, .limited(8 * 1024 * 1024)) catch |e|
+                return .{ .status = status, .err = @errorName(e) };
+            const trimmed = std.mem.trimStart(u8, full, " \t\r\n");
+            if (trimmed.len > 0 and trimmed[0] == '{') {
+                const comp = parseNonStreaming(arena, trimmed) catch |e|
+                    return .{ .status = status, .err = @errorName(e), .raw_error = full };
+                if (opts.sink) |s| {
+                    s.emitReasoning(comp.reasoning);
+                    s.emitContent(comp.content);
+                }
+                return .{ .status = status, .completion = comp };
+            }
+            const comp = parseSsePayload(arena, full, opts.sink) catch |e|
+                return .{ .status = status, .err = @errorName(e), .raw_error = full };
+            return .{ .status = status, .completion = comp };
+        }
+
+        const comp = readSseStream(arena, reader, opts.sink) catch |e|
+            return .{ .status = status, .err = @errorName(e) };
+        return .{ .status = status, .completion = comp };
+    }
+
+    const resp_body = reader.allocRemaining(arena, .limited(8 * 1024 * 1024)) catch |e|
+        return .{ .status = status, .err = @errorName(e) };
+    const comp = parseNonStreaming(arena, resp_body) catch |e|
+        return .{ .status = status, .err = @errorName(e), .raw_error = resp_body };
+    if (opts.sink) |s| {
+        s.emitReasoning(comp.reasoning);
+        s.emitContent(comp.content);
+    }
+    return .{ .status = status, .completion = comp };
 }
 
 fn sleepDeadline(io: std.Io, timeout_ms: u64) void {
@@ -272,368 +320,461 @@ fn sleepDeadline(io: std.Io, timeout_ms: u64) void {
     d.sleep(io) catch {};
 }
 
-/// Builds an OpenAI Responses request body. Leading consecutive `system` messages
-/// map to the top-level `instructions` field (the stable instruction prefix the
-/// backend caches natively); the remaining messages become typed `input` items.
-/// Providing a schema forces `text.format=json_schema/strict`. `store` controls
-/// server-side persistence; non-null `previous_response_id` chains from a prior
-/// response. Non-null `extra_body` merges its object members into the top level
-/// for dynamic fields such as reasoning controls.
+/// Builds a Chat Completions JSON request body.
 pub fn buildRequestBody(
     arena: std.mem.Allocator,
     model: []const u8,
     messages: []const Message,
     opts: ChatOptions,
     extra_body: ?std.json.Value,
-    store: bool,
-    previous_response_id: ?[]const u8,
 ) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(arena);
     const w = &aw.writer;
 
     try w.writeAll("{\"model\":");
     try jsonio.writeString(w, model);
-    try w.writeAll(if (store) ",\"store\":true" else ",\"store\":false");
-    if (previous_response_id) |pid| {
-        try w.writeAll(",\"previous_response_id\":");
-        try jsonio.writeString(w, pid);
+    if (opts.stream) {
+        try w.writeAll(",\"stream\":true,\"stream_options\":{\"include_usage\":true}");
+    } else {
+        try w.writeAll(",\"stream\":false");
     }
     if (opts.temperature) |t| try w.print(",\"temperature\":{d}", .{t});
 
-    // Stable instruction prefix: the leading system segment carries system_prompt,
-    // tool descriptions, and the skill manifest, which stay byte-stable across the
-    // loop. Sending it as `instructions` lets the backend cache the fixed prefix.
-    const sys_end = leadingSystemEnd(messages);
-    if (sys_end > 0) {
-        try w.writeAll(",\"instructions\":");
-        try writeJoinedSystem(w, arena, messages[0..sys_end]);
-    }
-
-    try w.writeAll(",\"input\":[");
-    var first = true;
-    for (messages[sys_end..]) |m| {
-        if (!first) try w.writeByte(',');
-        first = false;
+    try w.writeAll(",\"messages\":[");
+    for (messages, 0..) |m, i| {
+        if (i != 0) try w.writeByte(',');
         try w.writeAll("{\"role\":\"");
         try w.writeAll(@tagName(m.role));
         try w.writeAll("\",\"content\":");
         try jsonio.writeString(w, m.content);
+        if (m.role == .tool) {
+            if (m.tool_call_id) |cid| {
+                try w.writeAll(",\"tool_call_id\":");
+                try jsonio.writeString(w, cid);
+            }
+        }
+        if (m.role == .assistant and m.tool_calls.len > 0) {
+            try w.writeAll(",\"tool_calls\":[");
+            for (m.tool_calls, 0..) |tc, j| {
+                if (j != 0) try w.writeByte(',');
+                try w.writeAll("{\"id\":");
+                try jsonio.writeString(w, tc.id);
+                try w.writeAll(",\"type\":\"function\",\"function\":{\"name\":");
+                try jsonio.writeString(w, tc.name);
+                try w.writeAll(",\"arguments\":");
+                try jsonio.writeString(w, tc.arguments);
+                try w.writeAll("}}");
+            }
+            try w.writeByte(']');
+        }
         try w.writeByte('}');
     }
     try w.writeByte(']');
 
-    if (opts.json_schema) |schema| {
-        try w.writeAll(",\"text\":{\"format\":{\"type\":\"json_schema\",\"name\":");
-        try jsonio.writeString(w, opts.schema_name);
-        try w.writeAll(",\"strict\":true,\"schema\":");
-        try w.writeAll(schema); // Caller-provided valid JSON Schema object.
-        try w.writeAll("}}");
+    if (opts.tools.len > 0) {
+        try w.writeAll(",\"tools\":[");
+        for (opts.tools, 0..) |t, i| {
+            if (i != 0) try w.writeByte(',');
+            try w.writeAll("{\"type\":\"function\",\"function\":{\"name\":");
+            try jsonio.writeString(w, t.name);
+            try w.writeAll(",\"description\":");
+            try jsonio.writeString(w, t.description);
+            try w.writeAll(",\"parameters\":");
+            try w.writeAll(t.parameters_json);
+            try w.writeAll("}}");
+        }
+        try w.writeByte(']');
     }
 
     if (extra_body) |extra| try writeExtraBody(w, extra);
-
     try w.writeByte('}');
     return aw.writer.buffered();
 }
 
-/// Counts the leading consecutive `system` messages, the stable instruction
-/// prefix mapped to `instructions`. No leading system message returns 0.
-fn leadingSystemEnd(messages: []const Message) usize {
-    var i: usize = 0;
-    while (i < messages.len and messages[i].role == .system) : (i += 1) {}
-    return i;
-}
-
-/// Writes the system segment as one JSON string. Multiple system messages are
-/// joined with blank lines so the instruction prefix stays a single field.
-fn writeJoinedSystem(w: *std.Io.Writer, arena: std.mem.Allocator, sys: []const Message) !void {
-    if (sys.len == 1) {
-        try jsonio.writeString(w, sys[0].content);
-        return;
-    }
-    var joined: std.Io.Writer.Allocating = .init(arena);
-    for (sys, 0..) |m, i| {
-        if (i != 0) try joined.writer.writeAll("\n\n");
-        try joined.writer.writeAll(m.content);
-    }
-    try jsonio.writeString(w, joined.writer.buffered());
-}
-
-/// Injects user-configured extra_body object members into the top-level request
-/// body. Defensive behavior: only JSON objects are accepted; non-objects are
-/// ignored so bad config cannot create malformed request bodies. Values are
-/// serialized through std.json. Injection at the end means extra_body overwrites
-/// duplicate keys; config should not redefine core fields like model/input.
 fn writeExtraBody(w: *std.Io.Writer, extra: std.json.Value) !void {
     if (extra != .object) return;
     var it = extra.object.iterator();
     while (it.next()) |entry| {
+        const key = entry.key_ptr.*;
+        if (isReservedRequestField(key)) continue;
         try w.writeByte(',');
-        try jsonio.writeString(w, entry.key_ptr.*);
+        try jsonio.writeString(w, key);
         try w.writeByte(':');
         try w.print("{f}", .{std.json.fmt(entry.value_ptr.*, .{})});
     }
 }
 
-/// Defensively parses a Responses API response. Prefers a top-level `output_text`
-/// convenience field when present; otherwise concatenates `output[].content[]`
-/// entries with type `output_text`. A `refusal` part with no text output is
-/// surfaced as content with finish_reason `refusal` so upper layers can feed it
-/// back through the standard correction path instead of treating it as malformed.
-/// Any structural mismatch returns MalformedResponse, never panics.
-pub fn parseCompletion(arena: std.mem.Allocator, body: []const u8) !Completion {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch return error.MalformedResponse;
-    if (parsed != .object) return error.MalformedResponse;
-    const obj = parsed.object;
+fn isReservedRequestField(key: []const u8) bool {
+    return std.mem.eql(u8, key, "model") or
+        std.mem.eql(u8, key, "messages") or
+        std.mem.eql(u8, key, "tools") or
+        std.mem.eql(u8, key, "stream");
+}
 
-    const id = if (obj.get("id")) |v|
-        (if (v == .string) v.string else "")
-    else
-        "";
-    const finish_reason = if (obj.get("status")) |status|
-        (if (status == .string) status.string else "")
-    else
-        "";
+const PartialToolCall = struct {
+    id: std.ArrayList(u8) = .empty,
+    name: std.ArrayList(u8) = .empty,
+    arguments: std.ArrayList(u8) = .empty,
+};
 
-    if (obj.get("output_text")) |value| {
-        if (value == .string and value.string.len > 0) {
-            return .{ .content = value.string, .finish_reason = finish_reason, .id = id };
+const SseAccumulator = struct {
+    content: std.ArrayList(u8) = .empty,
+    reasoning: std.ArrayList(u8) = .empty,
+    tool_calls: std.ArrayList(PartialToolCall) = .empty,
+    finish_reason: []const u8 = "",
+    id: []const u8 = "",
+    usage: Usage = .{},
+    got_any_chunk: bool = false,
+
+    fn feedLine(self: *SseAccumulator, arena: std.mem.Allocator, raw_line: []const u8, sink: ?StreamSink) !bool {
+        const line = std.mem.trimEnd(u8, raw_line, "\r\n");
+        if (line.len == 0 or line[0] == ':') return false;
+        if (!std.mem.startsWith(u8, line, "data:")) return false;
+        var payload = line["data:".len..];
+        if (payload.len > 0 and payload[0] == ' ') payload = payload[1..];
+        payload = std.mem.trim(u8, payload, " \t");
+        if (payload.len == 0) return false;
+        if (std.mem.eql(u8, payload, "[DONE]")) return true;
+
+        const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, payload, .{}) catch return false;
+        if (parsed != .object) return false;
+        self.got_any_chunk = true;
+
+        if (parsed.object.get("id")) |iv| {
+            if (iv == .string and iv.string.len > 0) self.id = iv.string;
         }
+        if (parsed.object.get("usage")) |uv| {
+            const parsed_u = parseUsageValue(uv);
+            if (parsed_u.has_usage) self.usage = parsed_u;
+        }
+        const choices_val = parsed.object.get("choices") orelse return false;
+        if (choices_val != .array or choices_val.array.items.len == 0) return false;
+        const choice = choices_val.array.items[0];
+        if (choice != .object) return false;
+
+        if (choice.object.get("finish_reason")) |fr| {
+            if (fr == .string and fr.string.len > 0) self.finish_reason = fr.string;
+        }
+        const delta_val = choice.object.get("delta") orelse return false;
+        if (delta_val != .object) return false;
+        const delta = delta_val.object;
+
+        if (delta.get("reasoning_content") orelse delta.get("reasoning")) |rv| {
+            if (rv == .string and rv.string.len > 0) {
+                try self.reasoning.appendSlice(arena, rv.string);
+                if (sink) |s| s.emitReasoning(rv.string);
+            }
+        }
+        if (delta.get("content")) |cv| {
+            if (cv == .string and cv.string.len > 0) {
+                try self.content.appendSlice(arena, cv.string);
+                if (sink) |s| s.emitContent(cv.string);
+            }
+        }
+        if (delta.get("tool_calls")) |tcs| {
+            if (tcs == .array) {
+                for (tcs.array.items) |item| {
+                    try self.mergeToolCallDelta(arena, item);
+                }
+            }
+        }
+        return false;
     }
 
-    const output = obj.get("output") orelse return error.MalformedResponse;
-    if (output != .array) return error.MalformedResponse;
-
-    var aw: std.Io.Writer.Allocating = .init(arena);
-    const w = &aw.writer;
-    var found = false;
-    var refusal: ?[]const u8 = null;
-    for (output.array.items) |item| {
-        if (item != .object) continue;
-        const content = item.object.get("content") orelse continue;
-        if (content != .array) continue;
-        for (content.array.items) |part| {
-            if (part != .object) continue;
-            const typ = part.object.get("type") orelse continue;
-            if (typ != .string) continue;
-            if (std.mem.eql(u8, typ.string, "output_text")) {
-                const text = part.object.get("text") orelse continue;
-                if (text != .string) continue;
-                try w.writeAll(text.string);
-                found = true;
-            } else if (std.mem.eql(u8, typ.string, "refusal")) {
-                const text = part.object.get("refusal") orelse continue;
-                if (text == .string) refusal = text.string;
+    fn mergeToolCallDelta(self: *SseAccumulator, arena: std.mem.Allocator, item: std.json.Value) !void {
+        if (item != .object) return;
+        const idx: usize = blk: {
+            if (item.object.get("index")) |iv| {
+                if (iv == .integer and iv.integer >= 0) break :blk @intCast(iv.integer);
+            }
+            break :blk if (self.tool_calls.items.len == 0) 0 else self.tool_calls.items.len - 1;
+        };
+        if (idx >= 64) return;
+        while (self.tool_calls.items.len <= idx) {
+            try self.tool_calls.append(arena, .{});
+        }
+        var tc = &self.tool_calls.items[idx];
+        if (item.object.get("id")) |idv| {
+            if (idv == .string and idv.string.len > 0 and tc.id.items.len == 0) {
+                try tc.id.appendSlice(arena, idv.string);
+            }
+        }
+        if (item.object.get("function")) |fv| {
+            if (fv == .object) {
+                if (fv.object.get("name")) |nv| {
+                    if (nv == .string and nv.string.len > 0) {
+                        try tc.name.appendSlice(arena, nv.string);
+                    }
+                }
+                if (fv.object.get("arguments")) |av| {
+                    if (av == .string and av.string.len > 0) {
+                        try tc.arguments.appendSlice(arena, av.string);
+                    }
+                }
             }
         }
     }
-    if (found) return .{ .content = aw.writer.buffered(), .finish_reason = finish_reason, .id = id };
-    if (refusal) |r| return .{ .content = r, .finish_reason = "refusal", .id = id };
-    return error.MalformedResponse;
+
+    fn finish(self: *SseAccumulator, arena: std.mem.Allocator) !Completion {
+        var calls: std.ArrayList(ToolCall) = .empty;
+        for (self.tool_calls.items, 0..) |tc, idx| {
+            if (tc.name.items.len == 0) continue;
+            const call_id = if (tc.id.items.len > 0)
+                tc.id.items
+            else
+                try std.fmt.allocPrint(arena, "call_{d}", .{idx});
+            const args = if (tc.arguments.items.len > 0) tc.arguments.items else "{}";
+            try calls.append(arena, .{
+                .id = call_id,
+                .name = tc.name.items,
+                .arguments = args,
+            });
+        }
+        return .{
+            .content = self.content.items,
+            .reasoning = self.reasoning.items,
+            .tool_calls = calls.items,
+            .finish_reason = self.finish_reason,
+            .id = self.id,
+            .usage = self.usage,
+        };
+    }
+};
+
+fn readSseStream(arena: std.mem.Allocator, reader: *std.Io.Reader, sink: ?StreamSink) !Completion {
+    var acc: SseAccumulator = .{};
+    var line_buf: std.ArrayList(u8) = .empty;
+    while (true) {
+        line_buf.clearRetainingCapacity();
+        const line = reader.takeDelimiterInclusive('\n') catch |err| switch (err) {
+            error.EndOfStream => {
+                const rem = reader.take(reader.bufferedLen()) catch "";
+                if (rem.len > 0) {
+                    _ = try acc.feedLine(arena, rem, sink);
+                }
+                break;
+            },
+            error.StreamTooLong => {
+                // Assemble very long SSE line chunk-by-chunk.
+                while (true) {
+                    const chunk = reader.take(reader.bufferedLen()) catch "";
+                    if (chunk.len > 0) try line_buf.appendSlice(arena, chunk);
+                    if (reader.takeDelimiterInclusive('\n')) |tail| {
+                        try line_buf.appendSlice(arena, tail);
+                        break;
+                    } else |e2| switch (e2) {
+                        error.StreamTooLong => continue,
+                        error.EndOfStream => break,
+                        else => return e2,
+                    }
+                }
+                if (try acc.feedLine(arena, line_buf.items, sink)) break;
+                continue;
+            },
+            else => return err,
+        };
+        if (try acc.feedLine(arena, line, sink)) break;
+    }
+    if (!acc.got_any_chunk) return error.MalformedResponse;
+    return acc.finish(arena);
 }
 
-test "buildRequestBody emits Responses input and forces text.format json_schema/strict" {
+pub fn parseSsePayload(arena: std.mem.Allocator, payload: []const u8, sink: ?StreamSink) !Completion {
+    var acc: SseAccumulator = .{};
+    var it = std.mem.splitScalar(u8, payload, '\n');
+    while (it.next()) |line| {
+        if (try acc.feedLine(arena, line, sink)) break;
+    }
+    if (!acc.got_any_chunk) return error.MalformedResponse;
+    return acc.finish(arena);
+}
+
+/// Parses a standard non-streaming Chat Completions response JSON.
+pub fn parseNonStreaming(arena: std.mem.Allocator, body: []const u8) !Completion {
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{}) catch
+        return error.MalformedResponse;
+    if (parsed != .object) return error.MalformedResponse;
+
+    const id = if (parsed.object.get("id")) |iv| (if (iv == .string) iv.string else "") else "";
+    const choices_val = parsed.object.get("choices") orelse return error.MalformedResponse;
+    if (choices_val != .array or choices_val.array.items.len == 0) return error.MalformedResponse;
+    const choice = choices_val.array.items[0];
+    if (choice != .object) return error.MalformedResponse;
+
+    const finish_reason = if (choice.object.get("finish_reason")) |fr| (if (fr == .string) fr.string else "") else "";
+    const msg_val = choice.object.get("message") orelse return error.MalformedResponse;
+    if (msg_val != .object) return error.MalformedResponse;
+    const msg = msg_val.object;
+
+    const content = if (msg.get("content")) |cv| (if (cv == .string) cv.string else "") else "";
+    const reasoning = if (msg.get("reasoning_content") orelse msg.get("reasoning")) |rv|
+        (if (rv == .string) rv.string else "")
+    else
+        "";
+
+    var calls: std.ArrayList(ToolCall) = .empty;
+    if (msg.get("tool_calls")) |tcs| {
+        if (tcs == .array) {
+            for (tcs.array.items, 0..) |item, idx| {
+                if (item != .object) continue;
+                const fv = item.object.get("function") orelse continue;
+                if (fv != .object) continue;
+                const nv = fv.object.get("name") orelse continue;
+                if (nv != .string or nv.string.len == 0) continue;
+                const call_id = if (item.object.get("id")) |idv|
+                    (if (idv == .string and idv.string.len > 0) idv.string else try std.fmt.allocPrint(arena, "call_{d}", .{idx}))
+                else
+                    try std.fmt.allocPrint(arena, "call_{d}", .{idx});
+                const args = if (fv.object.get("arguments")) |av|
+                    (if (av == .string) av.string else "{}")
+                else
+                    "{}";
+                try calls.append(arena, .{
+                    .id = call_id,
+                    .name = nv.string,
+                    .arguments = args,
+                });
+            }
+        }
+    }
+
+    const usage = if (parsed.object.get("usage")) |uv| parseUsageValue(uv) else Usage{};
+    return .{
+        .content = content,
+        .reasoning = reasoning,
+        .tool_calls = calls.items,
+        .finish_reason = finish_reason,
+        .id = id,
+        .usage = usage,
+    };
+}
+
+fn jsonU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .integer => |n| if (n >= 0) @intCast(n) else null,
+        .float => |f| if (f >= 0) @intFromFloat(f) else null,
+        else => null,
+    };
+}
+
+fn jsonF64(obj: std.json.ObjectMap, key: []const u8) ?f64 {
+    const v = obj.get(key) orelse return null;
+    return switch (v) {
+        .float => |f| f,
+        .integer => |n| @floatFromInt(n),
+        else => null,
+    };
+}
+
+fn parseUsageValue(val: std.json.Value) Usage {
+    if (val != .object) return .{};
+    const obj = val.object;
+    const pt = jsonU64(obj, "prompt_tokens") orelse jsonU64(obj, "input_tokens") orelse 0;
+    const ct = jsonU64(obj, "completion_tokens") orelse jsonU64(obj, "output_tokens") orelse 0;
+    const tt = jsonU64(obj, "total_tokens") orelse (pt + ct);
+    if (pt == 0 and ct == 0 and tt == 0) return .{};
+
+    var cached: u64 = 0;
+    if (obj.get("prompt_tokens_details")) |pd| {
+        if (pd == .object) cached = jsonU64(pd.object, "cached_tokens") orelse 0;
+    }
+    var reasoning: u64 = 0;
+    if (obj.get("completion_tokens_details")) |cd| {
+        if (cd == .object) reasoning = jsonU64(cd.object, "reasoning_tokens") orelse 0;
+    }
+    const tps = jsonF64(obj, "generation_tokens_per_second") orelse 0;
+
+    return .{
+        .prompt_tokens = pt,
+        .completion_tokens = ct,
+        .total_tokens = tt,
+        .cached_tokens = cached,
+        .reasoning_tokens = reasoning,
+        .tokens_per_sec = tps,
+        .requests = 1,
+        .has_usage = true,
+    };
+}
+
+test "buildRequestBody serializes messages, tool_calls, tool results, and tools" {
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
+    const tc = [_]ToolCall{.{ .id = "call_1", .name = "bash", .arguments = "{\"command\":\"ls\"}" }};
     const msgs = [_]Message{
         .{ .role = .system, .content = "sys" },
-        .{ .role = .user, .content = "hi \"there\"\n" },
+        .{ .role = .user, .content = "list files" },
+        .{ .role = .assistant, .content = "", .tool_calls = &tc },
+        .{ .role = .tool, .tool_call_id = "call_1", .content = "README.md" },
     };
-    const body = try buildRequestBody(arena, "gpt-5.1", &msgs, .{
-        .json_schema = "{\"type\":\"object\"}",
-        .schema_name = "scoot_step",
-    }, null, false, null);
-
-    // Must be valid JSON.
-    const v = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
-    defer v.deinit();
-    try std.testing.expect(v.value == .object);
-    // Responses shape: input array, text.format strict schema, model echoed.
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"input\":[") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"text\":{\"format\":{\"type\":\"json_schema\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"strict\":true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"model\":\"gpt-5.1\"") != null);
-    // No Chat Completions leftovers.
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"messages\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "response_format") == null);
-}
-
-test "buildRequestBody maps leading system messages to instructions, not input" {
-    const gpa = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const msgs = [_]Message{
-        .{ .role = .system, .content = "SYS-PROMPT" },
-        .{ .role = .system, .content = "SKILL-MANIFEST" },
-        .{ .role = .user, .content = "do it" },
-        .{ .role = .assistant, .content = "step" },
+    const tools = [_]ToolDef{
+        .{
+            .name = "bash",
+            .description = "Run shell command",
+            .parameters_json = "{\"type\":\"object\",\"properties\":{\"command\":{\"type\":\"string\"}},\"required\":[\"command\"]}",
+        },
     };
-    const body = try buildRequestBody(arena, "m", &msgs, .{}, null, false, null);
 
-    const v = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
-    defer v.deinit();
-    // Both system messages are joined into the single instructions string.
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"instructions\":\"SYS-PROMPT\\n\\nSKILL-MANIFEST\"") != null);
-    // Only non-system turns remain in input; no system role item is emitted.
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"role\":\"system\"") == null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"role\":\"user\",\"content\":\"do it\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"role\":\"assistant\",\"content\":\"step\"") != null);
+    const body = try buildRequestBody(arena, "Qwen4-35B-A3B-4bit", &msgs, .{ .tools = &tools, .stream = true }, null);
+    const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
+    try std.testing.expectEqualStrings("Qwen4-35B-A3B-4bit", parsed.object.get("model").?.string);
+    try std.testing.expect(parsed.object.get("stream").?.bool);
+    try std.testing.expectEqual(@as(usize, 4), parsed.object.get("messages").?.array.items.len);
+    try std.testing.expectEqual(@as(usize, 1), parsed.object.get("tools").?.array.items.len);
 }
 
-test "buildRequestBody store flag and previous_response_id chaining" {
+test "parseSsePayload accumulates reasoning, content, and chunked tool_calls" {
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
-
-    const stateless = try buildRequestBody(arena, "m", &msgs, .{}, null, false, null);
-    try std.testing.expect(std.mem.indexOf(u8, stateless, "\"store\":false") != null);
-    try std.testing.expect(std.mem.indexOf(u8, stateless, "previous_response_id") == null);
-
-    const chained = try buildRequestBody(arena, "m", &msgs, .{}, null, true, "resp_123");
-    try std.testing.expect(std.mem.indexOf(u8, chained, "\"store\":true") != null);
-    try std.testing.expect(std.mem.indexOf(u8, chained, "\"previous_response_id\":\"resp_123\"") != null);
+    const sse =
+        \\data: {"id":"c1","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"think "}}]}
+        \\
+        \\data: {"id":"c1","choices":[{"index":0,"delta":{"reasoning_content":"more"}}]}
+        \\
+        \\data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9","type":"function","function":{"name":"file_read","arguments":"{\"path\":"}}]}}]}
+        \\
+        \\data: {"id":"c1","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"README.md\"}"}}]}}]}
+        \\
+        \\data: {"id":"c1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+        \\
+        \\data: {"id":"c1","choices":[],"usage":{"prompt_tokens":120,"completion_tokens":45,"total_tokens":165,"prompt_tokens_details":{"cached_tokens":80},"completion_tokens_details":{"reasoning_tokens":20},"generation_tokens_per_second":92.5}}
+        \\
+        \\data: [DONE]
+        \\
+    ;
+    const comp = try parseSsePayload(arena, sse, null);
+    try std.testing.expectEqualStrings("c1", comp.id);
+    try std.testing.expectEqualStrings("think more", comp.reasoning);
+    try std.testing.expectEqualStrings("tool_calls", comp.finish_reason);
+    try std.testing.expectEqual(@as(usize, 1), comp.tool_calls.len);
+    try std.testing.expectEqualStrings("call_9", comp.tool_calls[0].id);
+    try std.testing.expectEqualStrings("file_read", comp.tool_calls[0].name);
+    try std.testing.expectEqualStrings("{\"path\":\"README.md\"}", comp.tool_calls[0].arguments);
+    try std.testing.expect(comp.usage.has_usage);
+    try std.testing.expectEqual(@as(u64, 120), comp.usage.prompt_tokens);
+    try std.testing.expectEqual(@as(u64, 45), comp.usage.completion_tokens);
+    try std.testing.expectEqual(@as(u64, 165), comp.usage.total_tokens);
+    try std.testing.expectEqual(@as(u64, 80), comp.usage.cached_tokens);
+    try std.testing.expectEqual(@as(u64, 20), comp.usage.reasoning_tokens);
 }
 
-test "buildRequestBody injects extra_body extra fields(dynamic passthrough)" {
-    const gpa = std.testing.allocator;
-    var parsed = try std.json.parseFromSlice(
-        std.json.Value,
-        gpa,
-        "{\"reasoning\":{\"effort\":\"high\"},\"service_tier\":\"priority\"}",
-        .{},
-    );
-    defer parsed.deinit();
-
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
-    const body = try buildRequestBody(arena, "gpt-5.5", &msgs, .{}, parsed.value, false, null);
-
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"service_tier\":\"priority\"") != null);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"reasoning\":{\"effort\":\"high\"}") != null);
-    const v = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
-    defer v.deinit();
-    try std.testing.expect(v.value == .object);
-    try std.testing.expect(std.mem.indexOf(u8, body, "\"model\":\"gpt-5.5\"") != null);
-}
-
-test "buildRequestBody ignores non-object extra_body(defensive)" {
-    const gpa = std.testing.allocator;
-    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, "42", .{});
-    defer parsed.deinit();
-
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
-    const body = try buildRequestBody(arena, "m", &msgs, .{}, parsed.value, false, null);
-
-    const v = try std.json.parseFromSlice(std.json.Value, gpa, body, .{});
-    defer v.deinit();
-    try std.testing.expect(v.value == .object);
-    try std.testing.expect(std.mem.indexOf(u8, body, ",42") == null);
-}
-
-test "parseCompletion extracts output_text, nested message content, and id" {
+test "parseNonStreaming extracts content and tool_calls" {
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const direct = try parseCompletion(arena,
-        \\{"id":"resp_1","status":"completed","output_text":"{\"action\":\"final\"}"}
-    );
-    try std.testing.expectEqualStrings("{\"action\":\"final\"}", direct.content);
-    try std.testing.expectEqualStrings("completed", direct.finish_reason);
-    try std.testing.expectEqualStrings("resp_1", direct.id);
-
-    const nested = try parseCompletion(arena,
-        \\{"id":"resp_2","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hello"}]}]}
-    );
-    try std.testing.expectEqualStrings("hello", nested.content);
-    try std.testing.expectEqualStrings("resp_2", nested.id);
-}
-
-test "parseCompletion surfaces refusal and rejects malformed without panic" {
-    const gpa = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(gpa);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    const refused = try parseCompletion(arena,
-        \\{"id":"resp_3","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"I cannot help with that."}]}]}
-    );
-    try std.testing.expectEqualStrings("I cannot help with that.", refused.content);
-    try std.testing.expectEqualStrings("refusal", refused.finish_reason);
-
-    try std.testing.expectError(error.MalformedResponse, parseCompletion(arena, "not json <<<"));
-    try std.testing.expectError(error.MalformedResponse, parseCompletion(arena, "{\"output\":[]}"));
-    try std.testing.expectError(error.MalformedResponse, parseCompletion(arena, "{}"));
-}
-
-test "ModelContext captures last response id within fixed buffer" {
-    var mc: ModelContext = .{};
-    try std.testing.expectEqualStrings("", mc.lastResponseId());
-    mc.rememberResponseId("resp_abc");
-    try std.testing.expectEqualStrings("resp_abc", mc.lastResponseId());
-
-    const long = "resp_" ++ ("x" ** 200);
-    mc.rememberResponseId(long);
-    try std.testing.expectEqual(mc.last_response_id_buf.len, mc.lastResponseId().len);
-}
-
-test "Client reports backend failure response" {
-    var c = Client.init(std.testing.io, "http://example.invalid/v1", "m", "");
-    const body = "backend rejected this request";
-    c.rememberBackendResponse(400, body);
-    try std.testing.expectEqual(@as(u16, 400), c.last_error_status);
-    try std.testing.expectEqualStrings(body, c.lastErrorBody());
-    try std.testing.expect(!c.last_error_body_truncated);
-
-    const long = try std.testing.allocator.alloc(u8, c.last_error_body_buf.len + 8);
-    defer std.testing.allocator.free(long);
-    @memset(long, 'x');
-    c.rememberBackendResponse(500, long);
-    try std.testing.expectEqual(c.last_error_body_buf.len, c.lastErrorBody().len);
-    try std.testing.expect(c.last_error_body_truncated);
-
-    c.clearLastError();
-    try std.testing.expectEqual(@as(u16, 0), c.last_error_status);
-    try std.testing.expectEqual(@as(usize, 0), c.lastErrorBody().len);
-    try std.testing.expect(!c.last_error_body_truncated);
-}
-
-test "Client backend request timeout returns BackendError without hanging" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const io = std.testing.io;
-
-    var c = Client.init(io, "http://10.255.255.1/v1", "m", "");
-    c.timeout_ms = 300;
-    const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
-
-    const t0 = std.Io.Clock.awake.now(io);
-    try std.testing.expectError(error.BackendError, c.chat(arena, &msgs, .{}));
-    const t1 = std.Io.Clock.awake.now(io);
-    const dt_ns = t0.durationTo(t1).nanoseconds;
-
-    try std.testing.expectEqual(@as(u16, 0), c.last_error_status);
-    try std.testing.expect(c.lastErrorBody().len > 0);
-    try std.testing.expect(dt_ns < 5 * std.time.ns_per_s);
-}
-
-test {
-    std.testing.refAllDecls(@This());
+    const body =
+        \\{"id":"c2","choices":[{"finish_reason":"stop","message":{"role":"assistant","reasoning_content":"ok","content":"hello"}}]}
+    ;
+    const comp = try parseNonStreaming(arena, body);
+    try std.testing.expectEqualStrings("hello", comp.content);
+    try std.testing.expectEqualStrings("ok", comp.reasoning);
+    try std.testing.expectEqual(@as(usize, 0), comp.tool_calls.len);
 }

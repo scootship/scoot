@@ -76,8 +76,13 @@ pub fn readLineRange(
     };
 }
 
-/// Overwrites a file, creating it if needed and truncating existing content.
+/// Overwrites a file, creating parent directories and the file if needed.
 pub fn write(io: std.Io, path: []const u8, content: []const u8) !void {
+    if (std.fs.path.dirname(path)) |parent| {
+        if (parent.len > 0 and !std.mem.eql(u8, parent, ".")) {
+            std.Io.Dir.cwd().createDirPath(io, parent) catch {};
+        }
+    }
     var file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
     defer file.close(io);
     var buf: [4096]u8 = undefined;
