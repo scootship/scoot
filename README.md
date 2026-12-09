@@ -41,6 +41,46 @@ git diff | ./zig-out/bin/scoot "review these changes"
 ./zig-out/bin/scoot -c "turn that into a commit message"
 ```
 
+## Multi-Model Profiles
+
+Define multiple backends/models in `~/.scoot/config.toml` and switch live with `/model` (TUI/REPL) or `-m <name>` (CLI):
+
+```toml
+[backend]
+default = "local"
+base_url = "http://127.0.0.1:8900/v1"
+model = "Qwen4-35B-A3B-4bit"
+
+[[models]]
+name = "local"
+base_url = "http://127.0.0.1:8900/v1"
+model = "Qwen4-35B-A3B-4bit"
+context_window = 65536
+max_output_tokens = 8192
+temperature = 0.6
+top_p = 0.95
+top_k = 20
+min_p = 0.05
+
+[[models]]
+name = "deepseek"
+base_url = "https://api.deepseek.com/v1"
+model = "deepseek-chat"
+api_key = "vault:deepseek"
+context_window = 131072
+max_output_tokens = 8192
+temperature = 1.0
+```
+
+Supported per-model parameters: `context_window` (alias `context_length`), `max_output_tokens` (alias `max_tokens`), `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `seed`, `reasoning_effort`, `enable_thinking`, `stop`, and arbitrary `extra_body`. Setting `context_window` enables token-aware auto-compaction and displays live `ctx:XX%` utilization in the TUI header and `/usage`.
+
+```sh
+scoot models                                     # list configured profiles & params
+scoot -m deepseek --temperature 0.2 "explain"    # override profile & params on CLI
+scoot --context-window 65536 --max-output-tokens 2048 --no-thinking "summarize"
+# Inside TUI: /model [name|#], /param [key val | reset]
+```
+
 ## Vault Usage
 
 ```sh

@@ -53,9 +53,207 @@ pub const StreamSink = struct {
 
 pub const ChatOptions = struct {
     tools: []const ToolDef = &.{},
-    temperature: ?f32 = null,
+    temperature: ?f64 = null,
     stream: bool = true,
     sink: ?StreamSink = null,
+};
+
+/// Per-model context window, output limit, and sampling parameters.
+pub const ModelParams = struct {
+    /// Model total context window in tokens (client-side compaction & UI display; not sent in JSON body).
+    context_window: ?u32 = null,
+    /// Max output tokens per completion (emitted as `max_tokens` unless `max_completion_tokens` is set).
+    max_output_tokens: ?u32 = null,
+    temperature: ?f64 = null,
+    top_p: ?f64 = null,
+    top_k: ?u32 = null,
+    min_p: ?f64 = null,
+    max_tokens: ?u32 = null,
+    max_completion_tokens: ?u32 = null,
+    presence_penalty: ?f64 = null,
+    frequency_penalty: ?f64 = null,
+    repetition_penalty: ?f64 = null,
+    seed: ?i64 = null,
+    reasoning_effort: ?[]const u8 = null,
+    enable_thinking: ?bool = null,
+    stop: []const []const u8 = &.{},
+
+    pub fn effectiveMaxOutputTokens(self: ModelParams) ?u32 {
+        return self.max_completion_tokens orelse self.max_tokens orelse self.max_output_tokens;
+    }
+
+    pub fn hasAny(self: ModelParams) bool {
+        return self.context_window != null or
+            self.max_output_tokens != null or
+            self.temperature != null or
+            self.top_p != null or
+            self.top_k != null or
+            self.min_p != null or
+            self.max_tokens != null or
+            self.max_completion_tokens != null or
+            self.presence_penalty != null or
+            self.frequency_penalty != null or
+            self.repetition_penalty != null or
+            self.seed != null or
+            (self.reasoning_effort != null and self.reasoning_effort.?.len > 0) or
+            self.enable_thinking != null or
+            self.stop.len > 0;
+    }
+
+    /// Writes a compact single-line summary like `ctx=65536 out=4096 temp=0.6 top_p=0.9 thinking=off`.
+    pub fn writeSummary(self: ModelParams, w: *std.Io.Writer) !void {
+        var first = true;
+        if (self.context_window) |v| {
+            try writeSep(w, &first);
+            try w.print("ctx={d}", .{v});
+        }
+        if (self.max_completion_tokens) |v| {
+            try writeSep(w, &first);
+            try w.print("max_comp={d}", .{v});
+        } else if (self.max_tokens orelse self.max_output_tokens) |v| {
+            try writeSep(w, &first);
+            try w.print("out={d}", .{v});
+        }
+        if (self.temperature) |v| {
+            try writeSep(w, &first);
+            try w.print("temp={d:.2}", .{v});
+        }
+        if (self.top_p) |v| {
+            try writeSep(w, &first);
+            try w.print("top_p={d:.2}", .{v});
+        }
+        if (self.top_k) |v| {
+            try writeSep(w, &first);
+            try w.print("top_k={d}", .{v});
+        }
+        if (self.min_p) |v| {
+            try writeSep(w, &first);
+            try w.print("min_p={d:.2}", .{v});
+        }
+        if (self.presence_penalty) |v| {
+            try writeSep(w, &first);
+            try w.print("pres={d:.2}", .{v});
+        }
+        if (self.frequency_penalty) |v| {
+            try writeSep(w, &first);
+            try w.print("freq={d:.2}", .{v});
+        }
+        if (self.repetition_penalty) |v| {
+            try writeSep(w, &first);
+            try w.print("rep={d:.2}", .{v});
+        }
+        if (self.seed) |v| {
+            try writeSep(w, &first);
+            try w.print("seed={d}", .{v});
+        }
+        if (self.reasoning_effort) |v| if (v.len > 0) {
+            try writeSep(w, &first);
+            try w.print("reasoning={s}", .{v});
+        };
+        if (self.enable_thinking) |v| {
+            try writeSep(w, &first);
+            try w.print("thinking={s}", .{if (v) "on" else "off"});
+        }
+        if (self.stop.len > 0) {
+            try writeSep(w, &first);
+            try w.print("stop={d}", .{self.stop.len});
+        }
+    }
+
+    fn writeSep(w: *std.Io.Writer, first: *bool) !void {
+        if (!first.*) try w.writeByte(' ');
+        first.* = false;
+    }
+
+    /// Parses and applies one `<key> <value>` override (pass `"unset"` / `"null"` / `"none"` for numeric fields to clear).
+    pub fn setKeyValue(self: *ModelParams, arena: std.mem.Allocator, key: []const u8, raw_val: []const u8) !void {
+        const val = std.mem.trim(u8, raw_val, " \t");
+        const is_clear = std.ascii.eqlIgnoreCase(val, "unset") or std.ascii.eqlIgnoreCase(val, "null") or std.mem.eql(u8, val, "-");
+
+        if (std.mem.eql(u8, key, "context_window") or std.mem.eql(u8, key, "context_length") or std.mem.eql(u8, key, "ctx")) {
+            self.context_window = if (is_clear) null else std.fmt.parseInt(u32, val, 10) catch return error.InvalidParamValue;
+            return;
+        }
+        if (std.mem.eql(u8, key, "max_output_tokens") or std.mem.eql(u8, key, "out")) {
+            self.max_output_tokens = if (is_clear) null else std.fmt.parseInt(u32, val, 10) catch return error.InvalidParamValue;
+            self.max_tokens = null;
+            return;
+        }
+        if (std.mem.eql(u8, key, "temperature") or std.mem.eql(u8, key, "temp")) {
+            self.temperature = if (is_clear) null else std.fmt.parseFloat(f64, val) catch return error.InvalidParamValue;
+            return;
+        }
+        if (std.mem.eql(u8, key, "top_p")) {
+            self.top_p = if (is_clear) null else std.fmt.parseFloat(f64, val) catch return error.InvalidParamValue;
+            return;
+        }
+        if (std.mem.eql(u8, key, "top_k")) {
+            self.top_k = if (is_clear) null else std.fmt.parseInt(u32, val, 10) catch return error.InvalidParamValue;
+            return;
+        }
+        if (std.mem.eql(u8, key, "min_p")) {
+            self.min_p = if (is_clear) null else std.fmt.parseFloat(f64, val) catch return error.InvalidParamValue;
+            return;
+        }
+        if (std.mem.eql(u8, key, "max_tokens")) {
+            self.max_tokens = if (is_clear) null else std.fmt.parseInt(u32, val, 10) catch return error.InvalidParamValue;
+            self.max_output_tokens = null;
+            return;
+        }
+        if (std.mem.eql(u8, key, "max_completion_tokens")) {
+            self.max_completion_tokens = if (is_clear) null else std.fmt.parseInt(u32, val, 10) catch return error.InvalidParamValue;
+            return;
+        }
+        if (std.mem.eql(u8, key, "presence_penalty")) {
+            self.presence_penalty = if (is_clear) null else std.fmt.parseFloat(f64, val) catch return error.InvalidParamValue;
+            return;
+        }
+        if (std.mem.eql(u8, key, "frequency_penalty")) {
+            self.frequency_penalty = if (is_clear) null else std.fmt.parseFloat(f64, val) catch return error.InvalidParamValue;
+            return;
+        }
+        if (std.mem.eql(u8, key, "repetition_penalty")) {
+            self.repetition_penalty = if (is_clear) null else std.fmt.parseFloat(f64, val) catch return error.InvalidParamValue;
+            return;
+        }
+        if (std.mem.eql(u8, key, "seed")) {
+            self.seed = if (is_clear) null else std.fmt.parseInt(i64, val, 10) catch return error.InvalidParamValue;
+            return;
+        }
+        if (std.mem.eql(u8, key, "reasoning_effort") or std.mem.eql(u8, key, "reasoning")) {
+            self.reasoning_effort = if (is_clear) null else try arena.dupe(u8, val);
+            return;
+        }
+        if (std.mem.eql(u8, key, "enable_thinking") or std.mem.eql(u8, key, "thinking")) {
+            if (is_clear) {
+                self.enable_thinking = null;
+            } else if (std.ascii.eqlIgnoreCase(val, "true") or std.ascii.eqlIgnoreCase(val, "on") or std.mem.eql(u8, val, "1")) {
+                self.enable_thinking = true;
+            } else if (std.ascii.eqlIgnoreCase(val, "false") or std.ascii.eqlIgnoreCase(val, "off") or std.mem.eql(u8, val, "0")) {
+                self.enable_thinking = false;
+            } else {
+                return error.InvalidParamValue;
+            }
+            return;
+        }
+        return error.UnknownParam;
+    }
+
+    fn isEmittedField(self: ModelParams, opts_temp: ?f64, key: []const u8) bool {
+        if (std.mem.eql(u8, key, "temperature")) return (opts_temp orelse self.temperature) != null;
+        if (std.mem.eql(u8, key, "top_p")) return self.top_p != null;
+        if (std.mem.eql(u8, key, "top_k")) return self.top_k != null;
+        if (std.mem.eql(u8, key, "min_p")) return self.min_p != null;
+        if (std.mem.eql(u8, key, "max_tokens")) return self.max_completion_tokens == null and (self.max_tokens orelse self.max_output_tokens) != null;
+        if (std.mem.eql(u8, key, "max_completion_tokens")) return self.max_completion_tokens != null;
+        if (std.mem.eql(u8, key, "presence_penalty")) return self.presence_penalty != null;
+        if (std.mem.eql(u8, key, "frequency_penalty")) return self.frequency_penalty != null;
+        if (std.mem.eql(u8, key, "repetition_penalty")) return self.repetition_penalty != null;
+        if (std.mem.eql(u8, key, "seed")) return self.seed != null;
+        if (std.mem.eql(u8, key, "reasoning_effort")) return self.reasoning_effort != null and self.reasoning_effort.?.len > 0;
+        if (std.mem.eql(u8, key, "stop")) return self.stop.len > 0;
+        return false;
+    }
 };
 
 pub const Usage = struct {
@@ -97,6 +295,7 @@ pub const Client = struct {
     api_key: []const u8 = "",
     timeout_ms: u64 = default_timeout_ms,
     ca_file: ?[]const u8 = null,
+    params: ModelParams = .{},
     extra_body: ?std.json.Value = null,
     last_error_status: u16 = 0,
     last_error_body_buf: [2048]u8 = undefined,
@@ -120,7 +319,7 @@ pub const Client = struct {
         opts: ChatOptions,
     ) !Completion {
         self.clearLastError();
-        const body = try buildRequestBody(arena, self.model, messages, opts, self.extra_body);
+        const body = try buildRequestBody(arena, self.model, messages, opts, self.params, self.extra_body);
         const trimmed_base = std.mem.trimEnd(u8, self.base_url, "/");
         const url = try std.fmt.allocPrint(arena, "{s}/chat/completions", .{trimmed_base});
 
@@ -326,6 +525,7 @@ pub fn buildRequestBody(
     model: []const u8,
     messages: []const Message,
     opts: ChatOptions,
+    params: ModelParams,
     extra_body: ?std.json.Value,
 ) ![]u8 {
     var aw: std.Io.Writer.Allocating = .init(arena);
@@ -338,7 +538,38 @@ pub fn buildRequestBody(
     } else {
         try w.writeAll(",\"stream\":false");
     }
-    if (opts.temperature) |t| try w.print(",\"temperature\":{d}", .{t});
+    if (opts.temperature orelse params.temperature) |t| try w.print(",\"temperature\":{d}", .{t});
+    if (params.top_p) |v| try w.print(",\"top_p\":{d}", .{v});
+    if (params.top_k) |v| try w.print(",\"top_k\":{d}", .{v});
+    if (params.min_p) |v| try w.print(",\"min_p\":{d}", .{v});
+    if (params.max_completion_tokens) |v| {
+        try w.print(",\"max_completion_tokens\":{d}", .{v});
+    } else if (params.max_tokens orelse params.max_output_tokens) |v| {
+        try w.print(",\"max_tokens\":{d}", .{v});
+    }
+    if (params.presence_penalty) |v| try w.print(",\"presence_penalty\":{d}", .{v});
+    if (params.frequency_penalty) |v| try w.print(",\"frequency_penalty\":{d}", .{v});
+    if (params.repetition_penalty) |v| try w.print(",\"repetition_penalty\":{d}", .{v});
+    if (params.seed) |v| try w.print(",\"seed\":{d}", .{v});
+    if (params.reasoning_effort) |v| if (v.len > 0) {
+        try w.writeAll(",\"reasoning_effort\":");
+        try jsonio.writeString(w, v);
+    };
+    if (params.stop.len > 0) {
+        try w.writeAll(",\"stop\":[");
+        for (params.stop, 0..) |s, si| {
+            if (si != 0) try w.writeByte(',');
+            try jsonio.writeString(w, s);
+        }
+        try w.writeByte(']');
+    }
+    // Emit `chat_template_kwargs.enable_thinking` unless user already provided `chat_template_kwargs` in extra_body.
+    const extra_has_ctk = if (extra_body) |eb| (eb == .object and eb.object.contains("chat_template_kwargs")) else false;
+    if (params.enable_thinking) |et| {
+        if (!extra_has_ctk) {
+            try w.print(",\"chat_template_kwargs\":{{\"enable_thinking\":{s}}}", .{if (et) "true" else "false"});
+        }
+    }
 
     try w.writeAll(",\"messages\":[");
     for (messages, 0..) |m, i| {
@@ -386,17 +617,17 @@ pub fn buildRequestBody(
         try w.writeByte(']');
     }
 
-    if (extra_body) |extra| try writeExtraBody(w, extra);
+    if (extra_body) |extra| try writeExtraBody(w, extra, params, opts.temperature);
     try w.writeByte('}');
     return aw.writer.buffered();
 }
 
-fn writeExtraBody(w: *std.Io.Writer, extra: std.json.Value) !void {
+fn writeExtraBody(w: *std.Io.Writer, extra: std.json.Value, params: ModelParams, opts_temp: ?f64) !void {
     if (extra != .object) return;
     var it = extra.object.iterator();
     while (it.next()) |entry| {
         const key = entry.key_ptr.*;
-        if (isReservedRequestField(key)) continue;
+        if (isReservedRequestField(key) or params.isEmittedField(opts_temp, key)) continue;
         try w.writeByte(',');
         try jsonio.writeString(w, key);
         try w.writeByte(':');
@@ -408,7 +639,8 @@ fn isReservedRequestField(key: []const u8) bool {
     return std.mem.eql(u8, key, "model") or
         std.mem.eql(u8, key, "messages") or
         std.mem.eql(u8, key, "tools") or
-        std.mem.eql(u8, key, "stream");
+        std.mem.eql(u8, key, "stream") or
+        std.mem.eql(u8, key, "stream_options");
 }
 
 const PartialToolCall = struct {
@@ -718,10 +950,33 @@ test "buildRequestBody serializes messages, tool_calls, tool results, and tools"
         },
     };
 
-    const body = try buildRequestBody(arena, "Qwen4-35B-A3B-4bit", &msgs, .{ .tools = &tools, .stream = true }, null);
+    const stops = [_][]const u8{"END"};
+    const params = ModelParams{
+        .context_window = 65536,
+        .max_output_tokens = 2048,
+        .temperature = 0.25,
+        .top_p = 0.9,
+        .top_k = 20,
+        .min_p = 0.05,
+        .repetition_penalty = 1.05,
+        .seed = 42,
+        .reasoning_effort = "low",
+        .enable_thinking = false,
+        .stop = &stops,
+    };
+    const body = try buildRequestBody(arena, "Qwen4-35B-A3B-4bit", &msgs, .{ .tools = &tools, .stream = true }, params, null);
     const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, body, .{});
     try std.testing.expectEqualStrings("Qwen4-35B-A3B-4bit", parsed.object.get("model").?.string);
     try std.testing.expect(parsed.object.get("stream").?.bool);
+    try std.testing.expect(parsed.object.get("context_window") == null); // client-side only
+    try std.testing.expectEqual(@as(f64, 0.25), parsed.object.get("temperature").?.float);
+    try std.testing.expectEqual(@as(f64, 0.9), parsed.object.get("top_p").?.float);
+    try std.testing.expectEqual(@as(i64, 20), parsed.object.get("top_k").?.integer);
+    try std.testing.expectEqual(@as(i64, 2048), parsed.object.get("max_tokens").?.integer);
+    try std.testing.expectEqual(@as(i64, 42), parsed.object.get("seed").?.integer);
+    try std.testing.expectEqualStrings("low", parsed.object.get("reasoning_effort").?.string);
+    try std.testing.expect(!parsed.object.get("chat_template_kwargs").?.object.get("enable_thinking").?.bool);
+    try std.testing.expectEqualStrings("END", parsed.object.get("stop").?.array.items[0].string);
     try std.testing.expectEqual(@as(usize, 4), parsed.object.get("messages").?.array.items.len);
     try std.testing.expectEqual(@as(usize, 1), parsed.object.get("tools").?.array.items.len);
 }
