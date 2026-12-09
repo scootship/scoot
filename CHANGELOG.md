@@ -14,6 +14,21 @@ heading when cutting a release.
 
 ## [Unreleased]
 
+## [0.10.1] - 2026-12-09
+
+### Added
+
+- **Rich Markdown-to-ANSI TUI Renderer (`src/markdown.zig`)**: borderless `│` / `─┼─` GFM tables with CJK-accurate display widths, left/center/right alignment, inline bold/code/italic inside cells, automatic multi-line cell wrapping on narrow terminals, styled headings, sky-blue inline code, fenced code blocks with left accent gutter, hanging-indent lists/checkboxes, blockquotes, and horizontal rules.
+- **Collapsible Thinking Trace (`Thought for Xs`)**: TUI collapses finished reasoning blocks into a clean single-line `Thought for Xs` summary above the rendered Markdown answer (with a 3-line live preview while streaming), toggleable anytime via `/think` or `Ctrl-T`.
+- **Multi-Model Profiles (`[[models]]` + `/model` + `scoot models`)**: configure multiple backends/models in `~/.scoot/config.toml` with `[backend].default`, per-model endpoints, Vault/env keys, and live switching via `/model <name|#|model-id>` (TUI/REPL) or `scoot -m <name>` (CLI), with automatic rollback when a referenced Vault secret is missing.
+- **Per-Model Parameters & Context Window (`context_window`, `max_output_tokens`, `/param`)**: supports `context_window` (alias `context_length`), `max_output_tokens` (alias `max_tokens`), `max_completion_tokens`, `temperature`, `top_p`, `top_k`, `min_p`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `seed`, `reasoning_effort`, `enable_thinking` (`chat_template_kwargs.enable_thinking`), `stop`, and `extra_body`. Cross-endpoint switches isolate provider-specific knobs; `context_window` drives token-aware auto-compaction and displays live `ctx:XX%` in the TUI header and `/usage`. Added TUI `/param` and CLI `--context-window`, `--max-output-tokens`, `--temperature`, `--top-p`, `--reasoning-effort`, `--no-thinking`.
+- **SGR Mouse Wheel Scrolling (`/mouse`)**: smooth trackpad/mouse-wheel scrolling across the TUI viewport and during tool confirmation prompts.
+
+### Fixed
+
+- **TUI escape sequence & confirmation input handling**: uses `poll(25ms)` to separate bare `Esc` from multi-byte CSI/SS3/double-ESC sequences (`\x1bOB`, `\x1b\x1bOB`, SGR wheel, Shift/Ctrl arrows, bracketed paste), eliminating leaked characters (`OB`) in the input bar and accidental tool denials when scrolling during `[y]/[a]/[n]` confirmation prompts.
+- **Compact tool cards**: extracts primary arguments (`command`, `path`, `pattern`, `url`) for `⚙` tool cards and confirmation prompts, and formats `↳` results cleanly without noisy `exit_code=0` prefixes or right-edge overflow.
+
 ## [0.10.0] - 2026-12-08
 
 ### Added
@@ -501,7 +516,8 @@ First feature release since `v0.0.2` (which only carried release-workflow plumbi
 
 - Polished homepage/license metadata, infographic, bilingual user guide (#6, #19, #36)
 
-[Unreleased]: https://github.com/scootship/scoot/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/scootship/scoot/compare/v0.10.1...HEAD
+[0.10.1]: https://github.com/scootship/scoot/compare/v0.10.0...v0.10.1
 [0.10.0]: https://github.com/scootship/scoot/compare/v0.9.2...v0.10.0
 [0.9.2]: https://github.com/scootship/scoot/compare/v0.9.1...v0.9.2
 [0.9.1]: https://github.com/scootship/scoot/compare/v0.9.0...v0.9.1

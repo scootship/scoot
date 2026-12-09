@@ -41,6 +41,46 @@ git diff | ./zig-out/bin/scoot "审查这些改动"
 ./zig-out/bin/scoot -c "总结成三条要点"
 ```
 
+## 多模型配置与切换
+
+在 `~/.scoot/config.toml` 中通过 `[[models]]` 配置多个模型/服务商，支持在 TUI/REPL 中用 `/model` 实时切换，或在 CLI 用 `-m <别名>` 指定：
+
+```toml
+[backend]
+default = "local"
+base_url = "http://127.0.0.1:8900/v1"
+model = "Qwen4-35B-A3B-4bit"
+
+[[models]]
+name = "local"
+base_url = "http://127.0.0.1:8900/v1"
+model = "Qwen4-35B-A3B-4bit"
+context_window = 65536
+max_output_tokens = 8192
+temperature = 0.6
+top_p = 0.95
+top_k = 20
+min_p = 0.05
+
+[[models]]
+name = "deepseek"
+base_url = "https://api.deepseek.com/v1"
+model = "deepseek-chat"
+api_key = "vault:deepseek"
+context_window = 131072
+max_output_tokens = 8192
+temperature = 1.0
+```
+
+每个模型均支持独立配置参数：`context_window`（上下文窗口，单位 tokens，别名 `context_length`）、`max_output_tokens`（最大输出 tokens，别名 `max_tokens`）、`max_completion_tokens`、`temperature`、`top_p`、`top_k`、`min_p`、`presence_penalty`、`frequency_penalty`、`repetition_penalty`、`seed`、`reasoning_effort`、`enable_thinking`、`stop` 以及自定义 `extra_body`。配置 `context_window` 后，TUI 顶栏和 `/usage` 会实时显示 `ctx:XX%` 占用，并在逼近上限前按真实 token 数自动触发历史压缩。
+
+```sh
+scoot models                                       # 查看已配置模型与参数摘要
+scoot -m deepseek --temperature 0.2 "分析这段代码" # 命令行选用配置并覆盖参数
+scoot --context-window 65536 --max-output-tokens 2048 --no-thinking "一句话总结"
+# TUI 内：/model [别名|序号] 切换模型，/param [键 值|reset] 实时调参（如 /param ctx 65536）
+```
+
 ## 保险库（Vault）用法
 
 ```sh

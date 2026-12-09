@@ -22,6 +22,7 @@ pub const daemon = @import("daemon.zig");
 pub const audit = @import("audit.zig");
 pub const policy = @import("policy.zig");
 pub const regex = @import("regex.zig");
+pub const markdown = @import("markdown.zig");
 pub const tui = @import("tui.zig");
 
 test {

@@ -15,7 +15,9 @@ const builtin = @import("builtin");
 const agent = @import("agent.zig");
 const config = @import("config.zig");
 const llm = @import("llm.zig");
+const markdown = @import("markdown.zig");
 const policy = @import("policy.zig");
+const secret = @import("secret.zig");
 const session = @import("session.zig");
 const mcp = @import("tools/mcp.zig");
 const vault_mod = @import("vault.zig");
@@ -40,11 +42,14 @@ const Block = struct {
     kind: BlockKind,
     title: []const u8,
     body: std.ArrayList(u8) = .empty,
+    started_ms: i64 = 0,
+    finished_ms: i64 = 0,
 };
 
 const WrappedLine = struct {
     kind: BlockKind,
     is_header: bool,
+    preformatted: bool = false,
     text: []const u8,
 };
 
@@ -118,11 +123,11 @@ pub fn run(ctx: *Context) !void {
     var out_writer = stdout_file.writer(ctx.io, &out_buf);
     const out = &out_writer.interface;
 
-    // Enter alternate screen, enable mouse wheel reporting (SGR), hide cursor during paint.
-    try out.writeAll("\x1b[?1049h\x1b[2J\x1b[H");
+    // Enter alternate screen and enable SGR mouse wheel reporting; hide cursor during paint.
+    try out.writeAll("\x1b[?1049h\x1b[?1000h\x1b[?1006h\x1b[2J\x1b[H");
     try out.flush();
     defer {
-        out.writeAll("\x1b[0m\x1b[?25h\x1b[?1049l") catch {};
+        out.writeAll("\x1b[0m\x1b[?25h\x1b[?1006l\x1b[?1000l\x1b[?1049l") catch {};
         out.flush() catch {};
     }
 
@@ -156,8 +161,6 @@ pub fn run(ctx: *Context) !void {
 }
 
 const Key = union(enum) {
-    char: [4]u8,
-    char_len: u8, // unused standalone; see `utf8`
     utf8: struct { bytes: [4]u8, len: u8 },
     enter,
     newline,
@@ -171,12 +174,17 @@ const Key = union(enum) {
     end,
     page_up,
     page_down,
+    scroll_up,
+    scroll_down,
     ctrl_a,
     ctrl_c,
     ctrl_d,
     ctrl_e,
     ctrl_k,
     ctrl_l,
+    ctrl_n,
+    ctrl_p,
+    ctrl_t,
     ctrl_u,
     ctrl_w,
     escape,
@@ -195,6 +203,16 @@ fn readByte(fd: std.posix.fd_t) !u8 {
     }
 }
 
+fn readByteTimeout(fd: std.posix.fd_t, timeout_ms: i32) ?u8 {
+    var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+    while (true) {
+        const ready = std.posix.poll(&fds, timeout_ms) catch return null;
+        if (ready == 0) return null;
+        if ((fds[0].revents & std.posix.POLL.IN) == 0) return null;
+        return readByte(fd) catch null;
+    }
+}
+
 fn readKey(fd: std.posix.fd_t) !Key {
     const b = try readByte(fd);
     return switch (b) {
@@ -207,6 +225,9 @@ fn readKey(fd: std.posix.fd_t) !Key {
         5 => .ctrl_e,
         11 => .ctrl_k,
         12 => .ctrl_l,
+        14 => .ctrl_n,
+        16 => .ctrl_p,
+        20 => .ctrl_t,
         21 => .ctrl_u,
         23 => .ctrl_w,
         0x1b => parseEscape(fd),
@@ -223,53 +244,110 @@ fn readKey(fd: std.posix.fd_t) !Key {
     };
 }
 
-fn parseEscape(fd: std.posix.fd_t) !Key {
-    const b1 = readByte(fd) catch return .escape;
+fn parseEscape(fd: std.posix.fd_t) Key {
+    // Use a short poll timeout so a bare Esc press returns `.escape` immediately
+    // without blocking, while multi-byte escape sequences are consumed in full.
+    const b1 = readByteTimeout(fd, 25) orelse return .escape;
     if (b1 == '\r' or b1 == '\n') return .newline; // Alt+Enter -> newline
+    if (b1 == 0x1b) {
+        // Double-ESC (e.g. macOS Option+Up/Down sends `\x1b\x1bOA` / `\x1b\x1bOB`).
+        const inner = parseEscape(fd);
+        return switch (inner) {
+            .up, .scroll_up => .scroll_up,
+            .down, .scroll_down => .scroll_down,
+            .page_up => .page_up,
+            .page_down => .page_down,
+            else => .none,
+        };
+    }
+    if (b1 == 'O') {
+        const b2 = readByteTimeout(fd, 25) orelse return .none;
+        return decodeSs3(b2);
+    }
     if (b1 == '[') {
-        const b2 = readByte(fd) catch return .escape;
-        return switch (b2) {
+        var csi: [64]u8 = undefined;
+        var n: usize = 0;
+        while (n < csi.len) {
+            const ch = readByteTimeout(fd, 25) orelse break;
+            csi[n] = ch;
+            n += 1;
+            // X10 mouse sequence (`\x1b[M` + 3 raw bytes)
+            if (n == 1 and ch == 'M') {
+                var mb: [3]u8 = undefined;
+                var mi: usize = 0;
+                while (mi < 3) : (mi += 1) {
+                    mb[mi] = readByteTimeout(fd, 25) orelse return .none;
+                }
+                const btn = mb[0];
+                if (btn == 96) return .scroll_up; // 32 + 64
+                if (btn == 97) return .scroll_down; // 32 + 65
+                return .none;
+            }
+            // Final byte of any CSI sequence is in 0x40..0x7E
+            if (ch >= 0x40 and ch <= 0x7E) break;
+        }
+        return decodeCsi(csi[0..n]);
+    }
+    // Alt+<char> or unrecognized 2-byte escape: consume cleanly so nothing leaks.
+    return .none;
+}
+
+fn decodeSs3(b: u8) Key {
+    return switch (b) {
+        'A' => .up,
+        'B' => .down,
+        'C' => .right,
+        'D' => .left,
+        'H' => .home,
+        'F' => .end,
+        else => .none,
+    };
+}
+
+fn decodeCsi(seq: []const u8) Key {
+    if (seq.len == 0) return .none;
+    const final = seq[seq.len - 1];
+    // SGR mouse event: `<btn;col;rowM` or `<btn;col;rowm`
+    if (seq[0] == '<') {
+        if (final != 'M') return .none; // ignore releases
+        const semi = std.mem.indexOfScalar(u8, seq[1..], ';') orelse return .none;
+        const btn = std.fmt.parseInt(u32, seq[1 .. 1 + semi], 10) catch return .none;
+        if (btn == 64 or (btn & 67) == 64) return .scroll_up;
+        if (btn == 65 or (btn & 67) == 65) return .scroll_down;
+        return .none;
+    }
+    if (seq.len == 1) {
+        return switch (final) {
             'A' => .up,
             'B' => .down,
             'C' => .right,
             'D' => .left,
             'H' => .home,
             'F' => .end,
-            '1', '3', '4', '5', '6', '7', '8' => blk: {
-                const b3 = readByte(fd) catch break :blk .escape;
-                if (b3 == '~') {
-                    break :blk switch (b2) {
-                        '1', '7' => .home,
-                        '3' => .delete,
-                        '4', '8' => .end,
-                        '5' => .page_up,
-                        '6' => .page_down,
-                        else => .none,
-                    };
-                }
-                // Consume CSI modifier tail like `;5A`
-                var last = b3;
-                var guard: usize = 0;
-                while (last < 0x40 and guard < 8) : (guard += 1) {
-                    last = readByte(fd) catch break :blk .none;
-                }
-                break :blk switch (last) {
-                    'A' => .page_up,
-                    'B' => .page_down,
-                    else => .none,
-                };
-            },
-            else => .none,
-        };
-    } else if (b1 == 'O') {
-        const b2 = readByte(fd) catch return .escape;
-        return switch (b2) {
-            'H' => .home,
-            'F' => .end,
             else => .none,
         };
     }
-    return .escape;
+    if (final == '~') {
+        const body = seq[0 .. seq.len - 1];
+        const first_part = if (std.mem.indexOfScalar(u8, body, ';')) |s| body[0..s] else body;
+        const code = std.fmt.parseInt(u32, first_part, 10) catch return .none;
+        return switch (code) {
+            1, 7 => .home,
+            3 => .delete,
+            4, 8 => .end,
+            5 => .page_up,
+            6 => .page_down,
+            else => .none, // includes bracketed paste 200~/201~
+        };
+    }
+    // Modified navigation keys like `1;2A` (Shift+Up), `1;5A` (Ctrl+Up), `1;3B` (Alt+Down)
+    return switch (final) {
+        'A' => .scroll_up,
+        'B' => .scroll_down,
+        'H' => .home,
+        'F' => .end,
+        else => .none,
+    };
 }
 
 const UiState = struct {
@@ -283,10 +361,12 @@ const UiState = struct {
     history: std.ArrayList([]u8) = .empty,
     history_idx: ?usize = null,
     scroll_offset: usize = 0, // lines scrolled UP from bottom; 0 = follow bottom
-    status: []const u8 = "Ready  ·  Enter send  ·  PgUp/PgDn scroll  ·  /help commands  ·  Ctrl-C quit",
+    status: []const u8 = "Ready  ·  Enter send  ·  PgUp/PgDn scroll  ·  Ctrl-T think  ·  /help commands",
     confirm_prompt: ?[]const u8 = null,
     busy: bool = false,
     should_quit: bool = false,
+    show_thinking: bool = false,
+    mouse_enabled: bool = true,
     active_reasoning_idx: ?usize = null,
     active_assistant_idx: ?usize = null,
     last_render_ms: i64 = 0,
@@ -400,11 +480,27 @@ const UiState = struct {
             .ctrl_l => {
                 try self.out.writeAll("\x1b[2J");
             },
+            .ctrl_t => {
+                self.show_thinking = !self.show_thinking;
+                self.status = if (self.show_thinking)
+                    "Thinking trace expanded (Ctrl-T or /think to collapse)"
+                else
+                    "Thinking trace collapsed (Ctrl-T or /think to expand)";
+            },
+            .scroll_up => {
+                self.scroll_offset += 3;
+            },
+            .scroll_down => {
+                self.scroll_offset = if (self.scroll_offset > 3) self.scroll_offset - 3 else 0;
+            },
             .page_up => {
                 self.scroll_offset += 10;
             },
             .page_down => {
                 self.scroll_offset = if (self.scroll_offset > 10) self.scroll_offset - 10 else 0;
+            },
+            .escape => {
+                if (self.scroll_offset > 0) self.scroll_offset = 0;
             },
             .left => {
                 self.cursor = prevUtf8Pos(self.input.items, self.cursor);
@@ -444,7 +540,9 @@ const UiState = struct {
                 }
             },
             .up => {
-                if (self.history.items.len > 0) {
+                if (self.scroll_offset > 0) {
+                    self.scroll_offset += 3;
+                } else if (self.history.items.len > 0) {
                     const next_idx = if (self.history_idx) |idx| (if (idx > 0) idx - 1 else 0) else self.history.items.len - 1;
                     self.history_idx = next_idx;
                     self.input.clearRetainingCapacity();
@@ -453,6 +551,31 @@ const UiState = struct {
                 }
             },
             .down => {
+                if (self.scroll_offset > 0) {
+                    self.scroll_offset = if (self.scroll_offset > 3) self.scroll_offset - 3 else 0;
+                } else if (self.history_idx) |idx| {
+                    if (idx + 1 < self.history.items.len) {
+                        self.history_idx = idx + 1;
+                        self.input.clearRetainingCapacity();
+                        try self.input.appendSlice(gpa, self.history.items[idx + 1]);
+                        self.cursor = self.input.items.len;
+                    } else {
+                        self.history_idx = null;
+                        self.input.clearRetainingCapacity();
+                        self.cursor = 0;
+                    }
+                }
+            },
+            .ctrl_p => {
+                if (self.history.items.len > 0) {
+                    const next_idx = if (self.history_idx) |idx| (if (idx > 0) idx - 1 else 0) else self.history.items.len - 1;
+                    self.history_idx = next_idx;
+                    self.input.clearRetainingCapacity();
+                    try self.input.appendSlice(gpa, self.history.items[next_idx]);
+                    self.cursor = self.input.items.len;
+                }
+            },
+            .ctrl_n => {
                 if (self.history_idx) |idx| {
                     if (idx + 1 < self.history.items.len) {
                         self.history_idx = idx + 1;
@@ -508,18 +631,41 @@ const UiState = struct {
             try self.addBlock(.notice, "Commands",
                 \\/help                  Show this help
                 \\/clear                 Clear conversation and start fresh
-                \\/model [name]          Show or switch LLM model
+                \\/model [name|#|id]     List configured models or switch model/profile
+                \\/param [k v | reset]   Show or tune active model parameters (temperature, top_p, max_tokens, ...)
                 \\/mode [mode]           Switch policy: confirm | guarded | yolo | readonly
                 \\/mcp                   List connected MCP servers and discovered tools
                 \\/vault [list|set|rm]   Manage encrypted vault secrets (reference as vault:<name>)
                 \\/usage                 Show session token usage, cache hits, and speed
+                \\/think                 Toggle expanded reasoning trace (default: collapsed)
+                \\/mouse                 Toggle mouse wheel scrolling (hold Option/Shift to select text)
                 \\/skills                List loaded skills
                 \\/sessions              List recent saved sessions
                 \\/resume <id>           Load a saved session
                 \\/exit                  Save session and quit
                 \\
-                \\Keys: Enter=send, Alt+Enter/Ctrl-J=newline, PgUp/PgDn=scroll, Up/Down=history, Ctrl-C=clear/quit
+                \\Keys: Enter=send, Alt+Enter/Ctrl-J=newline, PgUp/PgDn=scroll, Ctrl-T=think, Up/Down=history, Ctrl-C=clear/quit
             );
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "/think")) {
+            self.show_thinking = !self.show_thinking;
+            self.status = if (self.show_thinking)
+                "Thinking trace expanded (Ctrl-T or /think to collapse)"
+            else
+                "Thinking trace collapsed (Ctrl-T or /think to expand)";
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "/mouse")) {
+            self.mouse_enabled = !self.mouse_enabled;
+            if (self.mouse_enabled) {
+                try self.out.writeAll("\x1b[?1000h\x1b[?1006h");
+                self.status = "Mouse wheel scroll enabled (hold Option/Shift to select text)";
+            } else {
+                try self.out.writeAll("\x1b[?1006l\x1b[?1000l");
+                self.status = "Mouse capture disabled (drag to select text; PgUp/PgDn to scroll)";
+            }
+            try self.out.flush();
             return;
         }
         if (std.mem.eql(u8, cmd, "/clear")) {
@@ -532,18 +678,11 @@ const UiState = struct {
             return;
         }
         if (std.mem.eql(u8, cmd, "/model")) {
-            const trimmed = std.mem.trim(u8, arg, " \t");
-            if (trimmed.len == 0) {
-                var buf: [256]u8 = undefined;
-                const msg = std.fmt.bufPrint(&buf, "Current model: {s} ({s})", .{ self.ctx.client.model, self.ctx.client.base_url }) catch self.ctx.client.model;
-                try self.addBlock(.notice, "Model", msg);
-            } else {
-                const owned = try gpa.dupe(u8, trimmed);
-                self.ctx.client.model = owned;
-                var buf: [256]u8 = undefined;
-                const msg = std.fmt.bufPrint(&buf, "Switched model to: {s}", .{owned}) catch "Model updated.";
-                try self.addBlock(.notice, "Model", msg);
-            }
+            try self.handleModelSlash(arg);
+            return;
+        }
+        if (std.mem.eql(u8, cmd, "/param") or std.mem.eql(u8, cmd, "/params")) {
+            try self.handleParamSlash(arg);
             return;
         }
         if (std.mem.eql(u8, cmd, "/mode")) {
@@ -597,14 +736,27 @@ const UiState = struct {
                 try self.addBlock(.notice, "Usage", "No token usage recorded yet in this session.");
                 return;
             }
-            var buf: [384]u8 = undefined;
+            var buf: [512]u8 = undefined;
             const cache_pct: u64 = if (u.prompt_tokens > 0) (u.cached_tokens * 100) / u.prompt_tokens else 0;
-            const msg = std.fmt.bufPrint(
-                &buf,
-                "Requests:   {d}\nPrompt:     {d} (cached: {d}, {d}%)\nCompletion: {d} (reasoning: {d})\nTotal:      {d}\nLast ctx:   {d} tokens\nSpeed:      {d:.1} tok/s",
-                .{ u.requests, u.prompt_tokens, u.cached_tokens, cache_pct, u.completion_tokens, u.reasoning_tokens, u.total_tokens, self.ctx.ag.last_turn_prompt_tokens, u.tokens_per_sec },
-            ) catch "Usage recorded.";
-            try self.addBlock(.notice, "Usage", msg);
+            var aw_u: std.Io.Writer.Allocating = .init(gpa);
+            defer aw_u.deinit();
+            const uw = &aw_u.writer;
+            try uw.print(
+                "Requests:   {d}\nPrompt:     {d} (cached: {d}, {d}%)\nCompletion: {d} (reasoning: {d})\nTotal:      {d}\n",
+                .{ u.requests, u.prompt_tokens, u.cached_tokens, cache_pct, u.completion_tokens, u.reasoning_tokens, u.total_tokens },
+            );
+            if (self.ctx.client.params.context_window) |cw| {
+                const ctx_pct: u64 = if (cw > 0) (self.ctx.ag.last_turn_prompt_tokens * 100) / cw else 0;
+                try uw.print("Last ctx:   {d} / {d} tokens ({d}%)\n", .{ self.ctx.ag.last_turn_prompt_tokens, cw, ctx_pct });
+            } else {
+                try uw.print("Last ctx:   {d} tokens\n", .{self.ctx.ag.last_turn_prompt_tokens});
+            }
+            if (self.ctx.client.params.effectiveMaxOutputTokens()) |mo| {
+                try uw.print("Max output: {d} tokens\n", .{mo});
+            }
+            try uw.print("Speed:      {d:.1} tok/s", .{u.tokens_per_sec});
+            _ = &buf;
+            try self.addBlock(.notice, "Usage", aw_u.written());
             return;
         }
         if (std.mem.eql(u8, cmd, "/skills")) {
@@ -663,6 +815,191 @@ const UiState = struct {
         var buf: [128]u8 = undefined;
         const msg = std.fmt.bufPrint(&buf, "Unknown command '{s}'. Try /help.", .{cmd}) catch "Unknown command.";
         try self.addBlock(.err, "Command", msg);
+    }
+
+    fn handleModelSlash(self: *UiState, raw_arg: []const u8) !void {
+        const trimmed = std.mem.trim(u8, raw_arg, " \t");
+        if (trimmed.len == 0) {
+            var arena_state = std.heap.ArenaAllocator.init(self.ctx.gpa);
+            defer arena_state.deinit();
+            const a = arena_state.allocator();
+            var aw: std.Io.Writer.Allocating = .init(a);
+            const w = &aw.writer;
+
+            if (self.ctx.cfg.active_model_profile) |ap| {
+                try w.print("Active: [{s}] {s}  ({s})", .{ ap, self.ctx.client.model, self.ctx.client.base_url });
+            } else {
+                try w.print("Active: {s}  ({s})", .{ self.ctx.client.model, self.ctx.client.base_url });
+            }
+            if (self.ctx.client.params.hasAny()) {
+                try w.writeAll("\nParams: ");
+                try self.ctx.client.params.writeSummary(w);
+            }
+            try w.writeByte('\n');
+            if (self.ctx.cfg.models.len == 0) {
+                try w.writeAll("No [[models]] profiles in config.toml. Use `/model <model-id>` to switch on current endpoint, or add [[models]] entries.");
+            } else {
+                try w.writeAll("\nConfigured models:\n");
+                for (self.ctx.cfg.models, 0..) |p, idx| {
+                    const pname = p.effectiveName();
+                    const pmodel = p.effectiveModel();
+                    const purl = p.base_url orelse self.ctx.cfg.base_backend.base_url;
+                    const is_active = if (self.ctx.cfg.active_model_profile) |ap|
+                        std.mem.eql(u8, ap, pname)
+                    else
+                        std.mem.eql(u8, self.ctx.client.model, pmodel) and std.mem.eql(u8, self.ctx.client.base_url, purl);
+                    const marker = if (is_active) "●" else " ";
+                    if (p.vaultKeyName()) |vn| {
+                        try w.print("{s} {d}. {s} -> {s}  ({s}, vault:{s})", .{ marker, idx + 1, pname, pmodel, purl, vn });
+                    } else if (p.api_key_env) |ev| {
+                        if (ev.len > 0) {
+                            try w.print("{s} {d}. {s} -> {s}  ({s}, env:{s})", .{ marker, idx + 1, pname, pmodel, purl, ev });
+                        } else {
+                            try w.print("{s} {d}. {s} -> {s}  ({s})", .{ marker, idx + 1, pname, pmodel, purl });
+                        }
+                    } else {
+                        try w.print("{s} {d}. {s} -> {s}  ({s})", .{ marker, idx + 1, pname, pmodel, purl });
+                    }
+                    const mp = p.modelParams();
+                    if (mp.hasAny()) {
+                        try w.writeAll("  [");
+                        try mp.writeSummary(w);
+                        try w.writeByte(']');
+                    }
+                    try w.writeByte('\n');
+                }
+                try w.writeAll("\nSwitch with: /model <name | # | model-id>");
+            }
+            try self.addBlock(.notice, "Models", aw.written());
+            return;
+        }
+
+        if (self.ctx.cfg.findModelProfile(trimmed)) |prof| {
+            const prev_backend = self.ctx.cfg.backend;
+            const prev_active = self.ctx.cfg.active_model_profile;
+            self.ctx.cfg.selectModelProfile(prof);
+
+            const token = self.ctx.cfg.resolveTokenWithVault(
+                self.ctx.arena,
+                self.ctx.io,
+                self.ctx.env,
+                self.ctx.vault,
+            ) catch |err| switch (err) {
+                error.NoApiKey => secret.Secret{ .value = "", .source = .inline_value },
+                error.SecretNotFound => {
+                    self.ctx.cfg.backend = prev_backend;
+                    self.ctx.cfg.active_model_profile = prev_active;
+                    var ebuf: [256]u8 = undefined;
+                    const emsg = if (prof.vaultKeyName()) |vn|
+                        std.fmt.bufPrint(&ebuf, "Vault secret '{s}' not found for model '{s}'. Run `/vault set {s}` first.", .{ vn, prof.effectiveName(), vn }) catch "Vault secret not found."
+                    else
+                        std.fmt.bufPrint(&ebuf, "Missing secret for model '{s}'.", .{prof.effectiveName()}) catch "Missing secret.";
+                    try self.addBlock(.err, "Model", emsg);
+                    return;
+                },
+                else => {
+                    self.ctx.cfg.backend = prev_backend;
+                    self.ctx.cfg.active_model_profile = prev_active;
+                    try self.addBlock(.err, "Model", @errorName(err));
+                    return;
+                },
+            };
+
+            self.ctx.client.base_url = self.ctx.cfg.backend.base_url;
+            self.ctx.client.model = self.ctx.cfg.backend.model;
+            self.ctx.client.api_key = token.value;
+            self.ctx.client.timeout_ms = self.ctx.cfg.backend.timeout_ms;
+            self.ctx.client.ca_file = self.ctx.cfg.backend.ca_file;
+            self.ctx.client.params = self.ctx.cfg.backend.modelParams();
+            self.ctx.client.extra_body = self.ctx.cfg.backend.extra_body;
+            self.ctx.ag.syncModelParams(self.ctx.client.params);
+            self.ctx.ag.redact_secret_values = self.ctx.cfg.redactSecretValues(
+                self.ctx.arena,
+                self.ctx.client.api_key,
+                self.ctx.vault,
+            ) catch self.ctx.ag.redact_secret_values;
+
+            var buf: [320]u8 = undefined;
+            const msg = std.fmt.bufPrint(
+                &buf,
+                "Switched to [{s}] {s} ({s})",
+                .{ prof.effectiveName(), self.ctx.client.model, self.ctx.client.base_url },
+            ) catch "Model switched.";
+            try self.addBlock(.notice, "Model", msg);
+            return;
+        }
+
+        const owned = try self.ctx.arena.dupe(u8, trimmed);
+        self.ctx.cfg.backend.model = owned;
+        self.ctx.cfg.active_model_profile = null;
+        self.ctx.client.model = owned;
+        var buf: [320]u8 = undefined;
+        const msg = std.fmt.bufPrint(&buf, "Switched model to: {s} ({s})", .{ owned, self.ctx.client.base_url }) catch "Model updated.";
+        try self.addBlock(.notice, "Model", msg);
+    }
+
+    fn handleParamSlash(self: *UiState, raw_arg: []const u8) !void {
+        var arena_state = std.heap.ArenaAllocator.init(self.ctx.gpa);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+
+        var it = std.mem.tokenizeAny(u8, raw_arg, " \t");
+        const key = it.next() orelse {
+            var aw: std.Io.Writer.Allocating = .init(a);
+            const w = &aw.writer;
+            if (self.ctx.client.params.hasAny()) {
+                try w.writeAll("Active params: ");
+                try self.ctx.client.params.writeSummary(w);
+                try w.writeByte('\n');
+            } else {
+                try w.writeAll("Active params: (backend defaults)\n");
+            }
+            try w.writeAll(
+                \\Set with: /param <key> <value|unset>   or   /param reset
+                \\Keys: context_window (ctx), max_output_tokens (out), max_tokens, max_completion_tokens,
+                \\      temperature, top_p, top_k, min_p, presence_penalty, frequency_penalty,
+                \\      repetition_penalty, seed, reasoning_effort, enable_thinking
+            );
+            try self.addBlock(.notice, "Params", aw.written());
+            return;
+        };
+
+        if (std.mem.eql(u8, key, "reset")) {
+            self.ctx.client.params = .{};
+            self.ctx.cfg.backend.setModelParams(.{});
+            self.ctx.ag.syncModelParams(.{});
+            try self.addBlock(.notice, "Params", "Cleared all active model parameter overrides.");
+            return;
+        }
+
+        const val = std.mem.trim(u8, it.rest(), " \t");
+        if (val.len == 0) {
+            try self.addBlock(.err, "Params", "Usage: /param <key> <value|unset>  (e.g. /param temperature 0.3)");
+            return;
+        }
+
+        self.ctx.client.params.setKeyValue(self.ctx.arena, key, val) catch |err| switch (err) {
+            error.UnknownParam => {
+                try self.addBlock(.err, "Params", "Unknown parameter. Run `/param` to see supported keys.");
+                return;
+            },
+            error.InvalidParamValue => {
+                try self.addBlock(.err, "Params", "Invalid value for parameter (expected number, boolean, or `unset`).");
+                return;
+            },
+            else => return err,
+        };
+        self.ctx.cfg.backend.setModelParams(self.ctx.client.params);
+        self.ctx.ag.syncModelParams(self.ctx.client.params);
+
+        var aw: std.Io.Writer.Allocating = .init(a);
+        try aw.writer.print("Updated {s} = {s}", .{ key, val });
+        if (self.ctx.client.params.hasAny()) {
+            try aw.writer.writeAll("  (");
+            try self.ctx.client.params.writeSummary(&aw.writer);
+            try aw.writer.writeByte(')');
+        }
+        try self.addBlock(.notice, "Params", aw.written());
     }
 
     fn handleVaultSlash(self: *UiState, raw_arg: []const u8) !void {
@@ -795,6 +1132,20 @@ const UiState = struct {
         try self.addBlock(.notice, "Vault", msg);
     }
 
+    fn nowMs(self: *UiState) i64 {
+        return std.Io.Timestamp.now(self.ctx.io, .awake).toMilliseconds();
+    }
+
+    fn finishActiveReasoning(self: *UiState) void {
+        if (self.active_reasoning_idx) |idx| {
+            if (idx < self.blocks.items.len) {
+                const b = &self.blocks.items[idx];
+                if (b.finished_ms == 0) b.finished_ms = self.nowMs();
+            }
+            self.active_reasoning_idx = null;
+        }
+    }
+
     fn submitPrompt(self: *UiState, prompt: []const u8) !void {
         const gpa = self.ctx.gpa;
         try self.addBlock(.user, "You", prompt);
@@ -807,7 +1158,7 @@ const UiState = struct {
 
         const reply = self.ctx.ag.run(gpa, self.ctx.sess) catch |err| {
             self.busy = false;
-            self.active_reasoning_idx = null;
+            self.finishActiveReasoning();
             self.active_assistant_idx = null;
             var buf: [512]u8 = undefined;
             const detail = self.ctx.client.lastErrorBody();
@@ -816,16 +1167,16 @@ const UiState = struct {
             else
                 std.fmt.bufPrint(&buf, "Error: {s}", .{@errorName(err)}) catch @errorName(err);
             try self.addBlock(.err, "Error", msg);
-            self.status = "Ready  ·  Enter send  ·  /help commands";
+            self.status = "Ready  ·  Enter send  ·  Ctrl-T think  ·  /help commands";
             return;
         };
         defer gpa.free(reply);
 
         self.busy = false;
-        self.active_reasoning_idx = null;
+        self.finishActiveReasoning();
         self.active_assistant_idx = null;
         self.ctx.sess.persist(self.ctx.io, self.ctx.sessions_dir) catch {};
-        self.status = "Ready  ·  Enter send  ·  PgUp/PgDn scroll  ·  /help commands";
+        self.status = "Ready  ·  Enter send  ·  PgUp/PgDn scroll  ·  Ctrl-T think  ·  /help commands";
     }
 
     fn onAgentEvent(raw_ctx: *anyopaque, ev: agent.Event) void {
@@ -833,7 +1184,7 @@ const UiState = struct {
         const gpa = self.ctx.gpa;
         switch (ev) {
             .thinking => {
-                self.active_reasoning_idx = null;
+                self.finishActiveReasoning();
                 self.active_assistant_idx = null;
                 self.status = "Thinking...";
                 self.render() catch {};
@@ -841,14 +1192,17 @@ const UiState = struct {
             .reasoning_delta => |d| {
                 if (self.active_reasoning_idx == null) {
                     self.addBlock(.reasoning, "Thinking", "") catch return;
-                    self.active_reasoning_idx = self.blocks.items.len - 1;
+                    const idx = self.blocks.items.len - 1;
+                    self.blocks.items[idx].started_ms = self.nowMs();
+                    self.active_reasoning_idx = idx;
                 }
                 const b = &self.blocks.items[self.active_reasoning_idx.?];
                 b.body.appendSlice(gpa, d.chunk) catch return;
-                self.status = "Reasoning...";
+                self.status = "Reasoning...  (Ctrl-T to toggle trace)";
                 self.renderThrottled();
             },
             .content_delta => |d| {
+                self.finishActiveReasoning();
                 if (self.active_assistant_idx == null) {
                     self.addBlock(.assistant, "Scoot", "") catch return;
                     self.active_assistant_idx = self.blocks.items.len - 1;
@@ -859,9 +1213,9 @@ const UiState = struct {
                 self.renderThrottled();
             },
             .tool_start => |t| {
-                self.active_reasoning_idx = null;
+                self.finishActiveReasoning();
                 self.active_assistant_idx = null;
-                self.addBlock(.tool_call, t.name, previewText(t.arguments, 220)) catch {};
+                self.addBlock(.tool_call, t.name, previewText(t.arguments, 2048)) catch {};
                 self.status = "Running tool...";
                 self.render() catch {};
             },
@@ -871,6 +1225,7 @@ const UiState = struct {
                 self.render() catch {};
             },
             .final => |f| {
+                self.finishActiveReasoning();
                 if (self.active_assistant_idx == null and f.reply.len > 0) {
                     self.addBlock(.assistant, "Scoot", f.reply) catch {};
                 }
@@ -886,11 +1241,15 @@ const UiState = struct {
 
     fn onConfirm(raw_ctx: *anyopaque, tool_name: []const u8, arguments: []const u8) agent.ConfirmDecision {
         const self: *UiState = @ptrCast(@alignCast(raw_ctx));
+        var arena_state = std.heap.ArenaAllocator.init(self.ctx.gpa);
+        defer arena_state.deinit();
+        const summary = formatToolArgsCompact(arena_state.allocator(), tool_name, arguments, 88) catch previewText(arguments, 80);
+
         var buf: [256]u8 = undefined;
         const prompt = std.fmt.bufPrint(
             &buf,
-            "Allow {s}({s})?  [y] Yes  [a] Always  [n] No",
-            .{ tool_name, previewText(arguments, 80) },
+            "Allow {s}: {s}  [y] Yes  [a] Always  [n] No",
+            .{ tool_name, summary },
         ) catch "Allow tool call? [y] Yes [a] Always [n] No";
         self.confirm_prompt = prompt;
         self.render() catch {};
@@ -900,11 +1259,34 @@ const UiState = struct {
         }
 
         while (true) {
-            const b = readByte(self.in_fd) catch return .deny;
-            switch (b) {
-                'y', 'Y', '\r', '\n' => return .allow_once,
-                'a', 'A' => return .allow_session,
-                'n', 'N', 0x1b, 3 => return .deny,
+            const key = readKey(self.in_fd) catch return .deny;
+            switch (key) {
+                .enter => return .allow_once,
+                .escape, .ctrl_c => return .deny,
+                .scroll_up => {
+                    self.scroll_offset += 3;
+                    self.render() catch {};
+                },
+                .scroll_down => {
+                    self.scroll_offset = if (self.scroll_offset > 3) self.scroll_offset - 3 else 0;
+                    self.render() catch {};
+                },
+                .page_up => {
+                    self.scroll_offset += 10;
+                    self.render() catch {};
+                },
+                .page_down => {
+                    self.scroll_offset = if (self.scroll_offset > 10) self.scroll_offset - 10 else 0;
+                    self.render() catch {};
+                },
+                .utf8 => |u| {
+                    if (u.len == 1) switch (u.bytes[0]) {
+                        'y', 'Y' => return .allow_once,
+                        'a', 'A' => return .allow_session,
+                        'n', 'N' => return .deny,
+                        else => {},
+                    };
+                },
                 else => {},
             }
         }
@@ -927,13 +1309,109 @@ const UiState = struct {
         defer frame_arena_state.deinit();
         const fa = frame_arena_state.allocator();
 
-        // Build wrapped lines for all blocks.
+        // Build wrapped / Markdown-rendered lines for all blocks.
+        const content_w = if (cols > 2) cols - 2 else cols;
+        const now_ms = self.nowMs();
         var lines: std.ArrayList(WrappedLine) = .empty;
-        for (self.blocks.items) |*b| {
-            try lines.append(fa, .{ .kind = b.kind, .is_header = true, .text = b.title });
-            const max_w = if (cols > 4) cols - 3 else 16;
-            try wrapText(fa, &lines, b.kind, b.body.items, max_w);
-            try lines.append(fa, .{ .kind = .notice, .is_header = false, .text = "" });
+        for (self.blocks.items, 0..) |*b, bi| {
+            switch (b.kind) {
+                .user => {
+                    // Compact agy-style prompt line: `❯ <prompt>`
+                    const u_w = if (cols > 4) cols - 3 else 16;
+                    var u_lines: std.ArrayList(WrappedLine) = .empty;
+                    try wrapText(fa, &u_lines, .user, b.body.items, u_w);
+                    for (u_lines.items, 0..) |ul, ui| {
+                        var row: std.Io.Writer.Allocating = .init(fa);
+                        if (ui == 0) {
+                            try row.writer.print("\x1b[36;1m❯ \x1b[97;1m{s}\x1b[0m", .{ul.text});
+                        } else {
+                            try row.writer.print("  \x1b[97;1m{s}\x1b[0m", .{ul.text});
+                        }
+                        try lines.append(fa, .{ .kind = .user, .is_header = false, .preformatted = true, .text = row.written() });
+                    }
+                    try lines.append(fa, .{ .kind = .notice, .is_header = false, .text = "" });
+                },
+                .reasoning => {
+                    const is_active = (self.active_reasoning_idx != null and self.active_reasoning_idx.? == bi);
+                    const end_ms = if (is_active) now_ms else if (b.finished_ms > 0) b.finished_ms else now_ms;
+                    const elapsed_ms = if (b.started_ms > 0 and end_ms > b.started_ms) end_ms - b.started_ms else 0;
+                    const secs: u64 = @intCast(@divTrunc(elapsed_ms, 1000));
+                    const label = if (is_active)
+                        (if (secs > 0)
+                            try std.fmt.allocPrint(fa, "\x1b[38;5;243mThinking… ({d}s)\x1b[0m", .{secs})
+                        else
+                            "\x1b[38;5;243mThinking…\x1b[0m")
+                    else
+                        (if (secs > 0)
+                            try std.fmt.allocPrint(fa, "\x1b[38;5;243mThought for {d}s\x1b[0m", .{secs})
+                        else
+                            "\x1b[38;5;243mThought for <1s\x1b[0m");
+                    try lines.append(fa, .{ .kind = .reasoning, .is_header = false, .preformatted = true, .text = label });
+
+                    if (self.show_thinking or is_active) {
+                        const r_w = if (cols > 6) cols - 5 else 16;
+                        var r_lines: std.ArrayList(WrappedLine) = .empty;
+                        try wrapText(fa, &r_lines, .reasoning, b.body.items, r_w);
+                        const slice = if (!self.show_thinking and r_lines.items.len > 3)
+                            r_lines.items[r_lines.items.len - 3 ..]
+                        else
+                            r_lines.items;
+                        for (slice) |rl| {
+                            if (rl.text.len == 0) continue;
+                            const styled = try std.fmt.allocPrint(fa, "\x1b[38;5;240m│ \x1b[38;5;243;3m{s}\x1b[0m", .{rl.text});
+                            try lines.append(fa, .{ .kind = .reasoning, .is_header = false, .preformatted = true, .text = styled });
+                        }
+                    }
+                    // Keep `Thought for Xs` tight above the immediately following assistant reply (like agy).
+                    const next_is_assistant = (bi + 1 < self.blocks.items.len and self.blocks.items[bi + 1].kind == .assistant);
+                    if (!next_is_assistant) {
+                        try lines.append(fa, .{ .kind = .notice, .is_header = false, .text = "" });
+                    }
+                },
+                .assistant => {
+                    const md_lines = try markdown.render(fa, b.body.items, content_w);
+                    for (md_lines.items) |ml| {
+                        try lines.append(fa, .{
+                            .kind = .assistant,
+                            .is_header = false,
+                            .preformatted = true,
+                            .text = ml,
+                        });
+                    }
+                    try lines.append(fa, .{ .kind = .notice, .is_header = false, .text = "" });
+                },
+                .tool_call => {
+                    const max_arg_b = @min(@max(content_w, 40), 160);
+                    const one = try formatToolArgsCompact(fa, b.title, b.body.items, max_arg_b);
+                    const styled = if (one.len > 0)
+                        try std.fmt.allocPrint(fa, "\x1b[38;5;214m⚙ {s}\x1b[38;5;244m  {s}\x1b[0m", .{ b.title, one })
+                    else
+                        try std.fmt.allocPrint(fa, "\x1b[38;5;214m⚙ {s}\x1b[0m", .{b.title});
+                    try lines.append(fa, .{ .kind = .tool_call, .is_header = false, .preformatted = true, .text = styled });
+                },
+                .tool_result => {
+                    const max_res_w = if (content_w > 6) content_w - 5 else 24;
+                    const summary = try formatToolResultCompact(fa, b.body.items, max_res_w);
+                    const styled = try std.fmt.allocPrint(fa, "\x1b[38;5;240m  ↳ {s}\x1b[0m", .{summary});
+                    try lines.append(fa, .{ .kind = .tool_result, .is_header = false, .preformatted = true, .text = styled });
+                    const next_is_tool = (bi + 1 < self.blocks.items.len and
+                        (self.blocks.items[bi + 1].kind == .tool_call or self.blocks.items[bi + 1].kind == .tool_result));
+                    if (!next_is_tool) {
+                        try lines.append(fa, .{ .kind = .notice, .is_header = false, .text = "" });
+                    }
+                },
+                .tool_denied => {
+                    const styled = try std.fmt.allocPrint(fa, "\x1b[31m  ✕ {s} (denied)\x1b[0m", .{b.title});
+                    try lines.append(fa, .{ .kind = .tool_denied, .is_header = false, .preformatted = true, .text = styled });
+                    try lines.append(fa, .{ .kind = .notice, .is_header = false, .text = "" });
+                },
+                .notice, .err => {
+                    try lines.append(fa, .{ .kind = b.kind, .is_header = true, .text = b.title });
+                    const max_w = if (cols > 5) cols - 4 else 16;
+                    try wrapText(fa, &lines, b.kind, b.body.items, max_w);
+                    try lines.append(fa, .{ .kind = .notice, .is_header = false, .text = "" });
+                },
+            }
         }
 
         const total = lines.items.len;
@@ -951,8 +1429,24 @@ const UiState = struct {
         var hdr_buf: [256]u8 = undefined;
         var in_buf: [24]u8 = undefined;
         var out_buf2: [24]u8 = undefined;
-        const hdr = if (u.has_usage)
-            std.fmt.bufPrint(
+        const hdr = if (u.has_usage) blk: {
+            if (self.ctx.client.params.context_window) |cw| {
+                const ctx_pct: u64 = if (cw > 0) (self.ctx.ag.last_turn_prompt_tokens * 100) / cw else 0;
+                break :blk std.fmt.bufPrint(
+                    &hdr_buf,
+                    " Scoot │ {s} │ {s} │ MCP:{d} │ tok:{s}/{s} │ ctx:{d}% │ {d:.0}t/s",
+                    .{
+                        self.ctx.client.model,
+                        @tagName(self.ctx.ag.policy_mode),
+                        mcp_tools,
+                        formatCompactTokens(&in_buf, u.prompt_tokens),
+                        formatCompactTokens(&out_buf2, u.completion_tokens),
+                        ctx_pct,
+                        u.tokens_per_sec,
+                    },
+                ) catch " Scoot";
+            }
+            break :blk std.fmt.bufPrint(
                 &hdr_buf,
                 " Scoot │ {s} │ {s} │ MCP:{d} │ tok:{s}/{s} │ {d:.0}t/s",
                 .{
@@ -963,13 +1457,12 @@ const UiState = struct {
                     formatCompactTokens(&out_buf2, u.completion_tokens),
                     u.tokens_per_sec,
                 },
-            ) catch " Scoot"
-        else
-            std.fmt.bufPrint(
-                &hdr_buf,
-                " Scoot │ {s} │ {s} │ MCP:{d} │ {s}",
-                .{ self.ctx.client.model, @tagName(self.ctx.ag.policy_mode), mcp_tools, self.ctx.sess.id },
             ) catch " Scoot";
+        } else std.fmt.bufPrint(
+            &hdr_buf,
+            " Scoot │ {s} │ {s} │ MCP:{d} │ {s}",
+            .{ self.ctx.client.model, @tagName(self.ctx.ag.policy_mode), mcp_tools, self.ctx.sess.id },
+        ) catch " Scoot";
         try w.writeAll("\x1b[48;5;236m\x1b[97;1m");
         try writeClippedWidth(w, hdr, cols);
         const hdr_w = displayWidth(hdr);
@@ -985,27 +1478,22 @@ const UiState = struct {
         }) {
             const wl = lines.items[idx];
             try w.writeAll("\x1b[2K");
-            if (wl.is_header) {
+            if (wl.preformatted) {
+                if (wl.text.len > 0) {
+                    try w.writeByte(' ');
+                    try markdown.writeClippedAnsi(w, wl.text, content_w);
+                }
+            } else if (wl.is_header) {
                 switch (wl.kind) {
-                    .user => try w.print("\x1b[36;1m▸ {s}\x1b[0m", .{wl.text}),
-                    .reasoning => try w.print("\x1b[90;3m  💭 {s}\x1b[0m", .{wl.text}),
-                    .assistant => try w.print("\x1b[32;1m◆ {s}\x1b[0m", .{wl.text}),
-                    .tool_call => try w.print("\x1b[33;1m  ⚙ {s}\x1b[0m", .{wl.text}),
-                    .tool_result => try w.print("\x1b[90m  ↳ {s}\x1b[0m", .{wl.text}),
-                    .tool_denied => try w.print("\x1b[31;1m  ✕ {s} (denied)\x1b[0m", .{wl.text}),
-                    .notice => try w.print("\x1b[34;1m• {s}\x1b[0m", .{wl.text}),
-                    .err => try w.print("\x1b[31;1m✕ {s}\x1b[0m", .{wl.text}),
+                    .notice => try w.print(" \x1b[38;5;75;1m• {s}\x1b[0m", .{wl.text}),
+                    .err => try w.print(" \x1b[31;1m✕ {s}\x1b[0m", .{wl.text}),
+                    else => try w.print(" \x1b[97;1m{s}\x1b[0m", .{wl.text}),
                 }
             } else if (wl.text.len > 0) {
                 switch (wl.kind) {
-                    .user => try w.writeAll("  \x1b[97m"),
-                    .reasoning => try w.writeAll("    \x1b[90;3m"),
-                    .assistant => try w.writeAll("  \x1b[0m"),
-                    .tool_call => try w.writeAll("    \x1b[33m"),
-                    .tool_result => try w.writeAll("    \x1b[90m"),
-                    .tool_denied => try w.writeAll("    \x1b[31m"),
-                    .notice => try w.writeAll("  \x1b[90m"),
-                    .err => try w.writeAll("  \x1b[31m"),
+                    .notice => try w.writeAll("   \x1b[38;5;246m"),
+                    .err => try w.writeAll("   \x1b[31m"),
+                    else => try w.writeAll("   \x1b[0m"),
                 }
                 try writeClippedWidth(w, wl.text, if (cols > 4) cols - 4 else cols);
                 try w.writeAll("\x1b[0m");
@@ -1131,31 +1619,37 @@ fn wrapText(
 }
 
 fn displayWidth(s: []const u8) usize {
-    var w: usize = 0;
-    var i: usize = 0;
-    while (i < s.len) {
-        const cp_len = std.unicode.utf8ByteSequenceLength(s[i]) catch 1;
-        const end = @min(i + cp_len, s.len);
-        w += utf8CharWidth(s[i..end]);
-        i = end;
-    }
-    return w;
+    return markdown.displayWidth(s);
 }
 
 fn utf8CharWidth(bytes: []const u8) usize {
-    if (bytes.len == 0) return 0;
-    if (bytes.len == 1) return if (bytes[0] < 0x20 or bytes[0] == 0x7f) 0 else 1;
-    const cp = std.unicode.utf8Decode(bytes) catch return 1;
-    if ((cp >= 0x1100 and cp <= 0x115F) or
-        (cp >= 0x2E80 and cp <= 0xA4CF) or
-        (cp >= 0xAC00 and cp <= 0xD7A3) or
-        (cp >= 0xF900 and cp <= 0xFAFF) or
-        (cp >= 0xFE10 and cp <= 0xFE6F) or
-        (cp >= 0xFF00 and cp <= 0xFF60) or
-        (cp >= 0x20000 and cp <= 0x2FFFD) or
-        (cp >= 0x1F300 and cp <= 0x1FAFF))
-        return 2;
-    return 1;
+    return markdown.utf8CharWidth(bytes);
+}
+
+fn singleLineCompact(arena: std.mem.Allocator, s: []const u8, max_bytes: usize) ![]u8 {
+    const trimmed = std.mem.trim(u8, s, " \t\r\n");
+    var out: std.ArrayList(u8) = .empty;
+    var prev_space = false;
+    var i: usize = 0;
+    while (i < trimmed.len and out.items.len < max_bytes) {
+        const c = trimmed[i];
+        if (c == '\r' or c == '\n' or c == '\t' or c == ' ') {
+            if (!prev_space) {
+                try out.append(arena, ' ');
+                prev_space = true;
+            }
+            i += 1;
+        } else {
+            const cp_len = std.unicode.utf8ByteSequenceLength(c) catch 1;
+            const end = @min(i + cp_len, trimmed.len);
+            if (out.items.len + (end - i) > max_bytes) break;
+            try out.appendSlice(arena, trimmed[i..end]);
+            prev_space = false;
+            i = end;
+        }
+    }
+    if (i < trimmed.len) try out.appendSlice(arena, "…");
+    return out.items;
 }
 
 fn writeClippedWidth(w: *std.Io.Writer, s: []const u8, max_width: usize) !void {
@@ -1227,6 +1721,82 @@ fn previewText(s: []const u8, max_bytes: usize) []const u8 {
     return trimmed[0..cut];
 }
 
+fn formatToolArgsCompact(arena: std.mem.Allocator, tool_name: []const u8, raw_args: []const u8, max_bytes: usize) ![]const u8 {
+    const trimmed = std.mem.trim(u8, raw_args, " \t\r\n");
+    if (trimmed.len == 0) return "";
+    if (trimmed[0] == '{') {
+        if (std.json.parseFromSlice(std.json.Value, arena, trimmed, .{})) |parsed| {
+            if (parsed.value == .object) {
+                const obj = parsed.value.object;
+                const primary_key: ?[]const u8 = if (std.mem.eql(u8, tool_name, "bash"))
+                    "command"
+                else if (std.mem.eql(u8, tool_name, "file_read") or
+                    std.mem.eql(u8, tool_name, "file_write") or
+                    std.mem.eql(u8, tool_name, "file_edit") or
+                    std.mem.eql(u8, tool_name, "list_dir"))
+                    "path"
+                else if (std.mem.eql(u8, tool_name, "http"))
+                    "url"
+                else if (std.mem.eql(u8, tool_name, "grep") or std.mem.eql(u8, tool_name, "glob"))
+                    "pattern"
+                else
+                    null;
+
+                if (primary_key) |k| {
+                    if (obj.get(k)) |v| {
+                        if (v == .string and v.string.len > 0) {
+                            if ((std.mem.eql(u8, tool_name, "grep") or std.mem.eql(u8, tool_name, "glob"))) {
+                                if (obj.get("path")) |pv| {
+                                    if (pv == .string and pv.string.len > 0) {
+                                        const combined = try std.fmt.allocPrint(arena, "{s} in {s}", .{ v.string, pv.string });
+                                        return try singleLineCompact(arena, combined, max_bytes);
+                                    }
+                                }
+                            }
+                            return try singleLineCompact(arena, v.string, max_bytes);
+                        }
+                    }
+                }
+            }
+        } else |_| {}
+    }
+    return try singleLineCompact(arena, trimmed, max_bytes);
+}
+
+fn formatToolResultCompact(arena: std.mem.Allocator, raw_out: []const u8, max_width: usize) ![]const u8 {
+    var trimmed = std.mem.trim(u8, raw_out, " \t\r\n");
+    if (trimmed.len == 0) return "ok";
+    var prefix: []const u8 = "";
+    if (std.mem.startsWith(u8, trimmed, "exit_code=0")) {
+        trimmed = std.mem.trimStart(u8, trimmed["exit_code=0".len..], " \t\r\n");
+        if (trimmed.len == 0) return "ok";
+        prefix = "ok · ";
+    }
+    const max_b = @max(max_width * 2, 48);
+    const compact = try singleLineCompact(arena, trimmed, max_b);
+    const full = if (prefix.len > 0)
+        try std.fmt.allocPrint(arena, "{s}{s}", .{ prefix, compact })
+    else
+        compact;
+    if (displayWidth(full) <= max_width) return full;
+    // Clip cleanly by display width and append ellipsis
+    var out: std.ArrayList(u8) = .empty;
+    const budget = if (max_width > 2) max_width - 1 else 1;
+    var i: usize = 0;
+    var used: usize = 0;
+    while (i < full.len) {
+        const cp_len = std.unicode.utf8ByteSequenceLength(full[i]) catch 1;
+        const end = @min(i + cp_len, full.len);
+        const cw = utf8CharWidth(full[i..end]);
+        if (used + cw > budget) break;
+        try out.appendSlice(arena, full[i..end]);
+        used += cw;
+        i = end;
+    }
+    try out.appendSlice(arena, "…");
+    return out.items;
+}
+
 test "tui: utf8 display width and wrapping handle ASCII and CJK cleanly" {
     const gpa = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(gpa);
@@ -1242,4 +1812,35 @@ test "tui: utf8 display width and wrapping handle ASCII and CJK cleanly" {
     try std.testing.expectEqual(@as(usize, 2), lines.items.len);
     try std.testing.expectEqualStrings("你好世", lines.items[0].text);
     try std.testing.expectEqualStrings("界test", lines.items[1].text);
+}
+
+test "tui: escape decoder handles SS3, SGR mouse wheel, modified arrows, and bracketed paste" {
+    try std.testing.expectEqual(Key.up, decodeSs3('A'));
+    try std.testing.expectEqual(Key.down, decodeSs3('B'));
+    try std.testing.expectEqual(Key.scroll_up, decodeCsi("<64;12;5M"));
+    try std.testing.expectEqual(Key.scroll_down, decodeCsi("<65;12;5M"));
+    try std.testing.expectEqual(Key.none, decodeCsi("<0;12;5m"));
+    try std.testing.expectEqual(Key.scroll_up, decodeCsi("1;2A"));
+    try std.testing.expectEqual(Key.scroll_down, decodeCsi("1;5B"));
+    try std.testing.expectEqual(Key.page_up, decodeCsi("5~"));
+    try std.testing.expectEqual(Key.page_down, decodeCsi("6~"));
+    try std.testing.expectEqual(Key.none, decodeCsi("200~"));
+    try std.testing.expectEqual(Key.none, decodeCsi("201~"));
+}
+
+test "tui: tool args and result summaries strip raw JSON and clip cleanly" {
+    const gpa = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(gpa);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    const bash_sum = try formatToolArgsCompact(a, "bash", "{\"command\": \"df -h | head -5\"}", 80);
+    try std.testing.expectEqualStrings("df -h | head -5", bash_sum);
+
+    const grep_sum = try formatToolArgsCompact(a, "grep", "{\"pattern\": \"renderTable\", \"path\": \"src\"}", 80);
+    try std.testing.expectEqualStrings("renderTable in src", grep_sum);
+
+    const res_sum = try formatToolResultCompact(a, "exit_code=0\nFilesystem Size Used\n/dev/disk3 926Gi 470Gi", 28);
+    try std.testing.expect(std.mem.startsWith(u8, res_sum, "ok · Filesystem"));
+    try std.testing.expect(displayWidth(res_sum) <= 28);
 }

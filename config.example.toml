@@ -3,6 +3,8 @@
 [backend]
 # Any OpenAI-compatible Chat Completions endpoint (/v1/chat/completions):
 # local omlx / Ollama / vLLM, or hosted OpenAI / DeepSeek / OpenRouter.
+# Optional: select a default profile from [[models]] by its `name`:
+# default = "local"
 base_url = "http://127.0.0.1:8900/v1"
 model = "Qwen4-35B-A3B-4bit"
 timeout_ms = 180000
@@ -11,6 +13,64 @@ timeout_ms = 180000
 api_key_env = "OPENAI_API_KEY"
 # api_key_file = "/Users/you/.scoot/token"
 # api_key_cmd = "pass show openai"
+
+# Optional model window, output size, and sampling parameters (in [backend] and [[models]]):
+# context_window = 65536        # model context window in tokens (alias: context_length)
+# max_output_tokens = 8192      # max output tokens per reply (alias: max_tokens)
+# max_completion_tokens = 8192  # for OpenAI reasoning models requiring max_completion_tokens
+# temperature = 0.7
+# top_p = 0.9
+# top_k = 20
+# min_p = 0.05
+# presence_penalty = 0.0
+# frequency_penalty = 0.0
+# repetition_penalty = 1.05
+# seed = 42
+# reasoning_effort = "medium"   # low | medium | high | none
+# enable_thinking = true        # emits chat_template_kwargs.enable_thinking
+# stop = ["<|endoftext|>"]
+# extra_body = { service_tier = "default" }
+
+# Multi-model profiles (switch live with `/model <name|#|id>` or `scoot -m <name>`).
+# Omitted fields inherit from `[backend]` when targeting the same endpoint;
+# switching to a different `base_url` isolates provider-specific params cleanly.
+#
+# [[models]]
+# name = "local"
+# base_url = "http://127.0.0.1:8900/v1"
+# model = "Qwen4-35B-A3B-4bit"
+# context_window = 65536
+# max_output_tokens = 8192
+# temperature = 0.6
+# top_p = 0.95
+# top_k = 20
+# min_p = 0.05
+#
+# [[models]]
+# name = "local-fast"
+# model = "Qwen4-35B-A3B-4bit"
+# context_window = 65536
+# max_output_tokens = 2048
+# temperature = 0.2
+# enable_thinking = false
+#
+# [[models]]
+# name = "deepseek"
+# base_url = "https://api.deepseek.com/v1"
+# model = "deepseek-chat"
+# api_key = "vault:deepseek"
+# context_window = 131072
+# max_output_tokens = 8192
+# temperature = 1.0
+#
+# [[models]]
+# name = "gpt"
+# base_url = "https://api.openai.com/v1"
+# model = "gpt-4.1"
+# api_key = "vault:openai"
+# context_window = 128000
+# max_completion_tokens = 16384
+# reasoning_effort = "medium"
 
 [agent]
 max_turns = 32

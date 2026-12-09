@@ -18,6 +18,7 @@ const usage =
     \\  tui                     launch interactive full-screen TUI (default in TTY)
     \\  repl                    launch plain line-mode REPL
     \\  mcp                     connect to configured MCP servers and list discovered tools
+    \\  models                  list configured [[models]] profiles and active model
     \\  vault [list|set|get|rm] manage encrypted local secrets (reference as vault:<name>)
     \\  skills                  list discovered local skills
     \\  sessions [list]         list saved sessions
@@ -37,8 +38,15 @@ const usage =
     \\  -y, --yolo              auto-approve all tool calls (unrestricted mode)
     \\  --readonly              read-only mode (no shell, writes, or network)
     \\  --policy <mode>         confirm | guarded | readonly | yolo | unrestricted
-    \\  -m, --model <name>      override backend model
+    \\  -m, --model <name>      select configured model profile (name/#) or override model ID
     \\  --base-url <url>        override backend base URL
+    \\  --context-window <int>  set model context window size in tokens (e.g. 65536)
+    \\  --max-output-tokens <n> set max output tokens per reply (alias: --max-tokens)
+    \\  --temperature <float>   override sampling temperature
+    \\  --top-p <float>         override nucleus sampling top_p
+    \\  --max-tokens <int>      override max_tokens
+    \\  --reasoning-effort <v>  set reasoning_effort (low | medium | high | none)
+    \\  --no-thinking           disable model thinking (chat_template_kwargs.enable_thinking=false)
     \\  --scoot-home <dir>      override runtime directory (default ~/.scoot)
     \\  --trace                 print reasoning, tool trace, and token usage to stderr
     \\  --usage                 print token usage summary to stderr after one-shot runs
@@ -61,6 +69,7 @@ const Command = union(enum) {
     tui,
     repl,
     mcp,
+    models,
     vault: VaultAction,
     skills,
     sessions_list,
@@ -82,6 +91,12 @@ const CliOpts = struct {
     policy_override: ?[]const u8 = null,
     model_override: ?[]const u8 = null,
     base_url_override: ?[]const u8 = null,
+    context_window_override: ?u32 = null,
+    temperature_override: ?f64 = null,
+    top_p_override: ?f64 = null,
+    max_tokens_override: ?u32 = null,
+    reasoning_effort_override: ?[]const u8 = null,
+    no_thinking: bool = false,
     scoot_home: ?[]const u8 = null,
     trace: bool = false,
     show_usage: bool = false,
@@ -142,8 +157,20 @@ pub fn main(init: std.process.Init) !void {
         else => return err,
     };
     try cfg.applyEnvOverrides(arena, env);
-    if (opts.model_override) |m| cfg.backend.model = m;
+    if (opts.model_override) |m| _ = cfg.applyModelChoice(m);
     if (opts.base_url_override) |u| cfg.backend.base_url = u;
+    if (opts.context_window_override) |cw| {
+        cfg.backend.context_window = cw;
+        cfg.backend.context_length = null;
+    }
+    if (opts.temperature_override) |t| cfg.backend.temperature = t;
+    if (opts.top_p_override) |tp| cfg.backend.top_p = tp;
+    if (opts.max_tokens_override) |mt| {
+        cfg.backend.max_output_tokens = mt;
+        cfg.backend.max_tokens = null;
+    }
+    if (opts.reasoning_effort_override) |re| cfg.backend.reasoning_effort = re;
+    if (opts.no_thinking) cfg.backend.enable_thinking = false;
     if (opts.policy_override) |p| cfg.tools.policy = p;
 
     try cfg.dirs.ensure(io);
@@ -153,9 +180,24 @@ pub fn main(init: std.process.Init) !void {
             try out.print("home:     {s}\n", .{cfg.dirs.home});
             try out.print("config:   {s}\n", .{cfg.active_config_file});
             try out.print("base_url: {s}\n", .{cfg.backend.base_url});
-            try out.print("model:    {s}\n", .{cfg.backend.model});
+            if (cfg.active_model_profile) |ap| {
+                try out.print("model:    {s} (profile: {s})\n", .{ cfg.backend.model, ap });
+            } else {
+                try out.print("model:    {s}\n", .{cfg.backend.model});
+            }
+            try out.print("models:   {d} profile(s)\n", .{cfg.models.len});
+            const mp = cfg.backend.modelParams();
+            if (mp.hasAny()) {
+                try out.writeAll("params:   ");
+                try mp.writeSummary(out);
+                try out.writeByte('\n');
+            }
             try out.print("policy:   {s}\n", .{cfg.tools.policy});
             try out.print("mcp:      {d} server(s)\n", .{cfg.mcp.servers.len});
+            return;
+        },
+        .models => {
+            try printModels(out, cfg);
             return;
         },
         .doctor => {
@@ -287,6 +329,28 @@ fn parseArgs(arena: std.mem.Allocator, out: *Io.Writer, args: []const []const u8
             i += 1;
             if (i >= args.len) return error.ExitUsage;
             opts.base_url_override = args[i];
+        } else if (eql(arg, "--context-window") or eql(arg, "--context-length")) {
+            i += 1;
+            if (i >= args.len) return error.ExitUsage;
+            opts.context_window_override = std.fmt.parseInt(u32, args[i], 10) catch return error.ExitUsage;
+        } else if (eql(arg, "--max-output-tokens") or eql(arg, "--max-tokens")) {
+            i += 1;
+            if (i >= args.len) return error.ExitUsage;
+            opts.max_tokens_override = std.fmt.parseInt(u32, args[i], 10) catch return error.ExitUsage;
+        } else if (eql(arg, "--temperature")) {
+            i += 1;
+            if (i >= args.len) return error.ExitUsage;
+            opts.temperature_override = std.fmt.parseFloat(f64, args[i]) catch return error.ExitUsage;
+        } else if (eql(arg, "--top-p")) {
+            i += 1;
+            if (i >= args.len) return error.ExitUsage;
+            opts.top_p_override = std.fmt.parseFloat(f64, args[i]) catch return error.ExitUsage;
+        } else if (eql(arg, "--reasoning-effort")) {
+            i += 1;
+            if (i >= args.len) return error.ExitUsage;
+            opts.reasoning_effort_override = args[i];
+        } else if (eql(arg, "--no-thinking")) {
+            opts.no_thinking = true;
         } else if (eql(arg, "--scoot-home")) {
             i += 1;
             if (i >= args.len) return error.ExitUsage;
@@ -310,6 +374,8 @@ fn parseArgs(arena: std.mem.Allocator, out: *Io.Writer, args: []const []const u8
                 opts.cmd = .repl;
             } else if (eql(arg, "mcp")) {
                 opts.cmd = .mcp;
+            } else if (eql(arg, "models")) {
+                opts.cmd = .models;
             } else if (eql(arg, "vault")) {
                 if (i + 1 >= args.len or std.mem.startsWith(u8, args[i + 1], "-")) {
                     opts.cmd = .{ .vault = .list };
@@ -436,6 +502,7 @@ fn prepareSession(
     var client = scoot.llm.Client.init(io, cfg.backend.base_url, cfg.backend.model, token);
     client.ca_file = cfg.backend.ca_file;
     client.timeout_ms = cfg.backend.timeout_ms;
+    client.params = cfg.backend.modelParams();
     client.extra_body = cfg.backend.extra_body;
 
     var mcp_mgr = scoot.tools.mcp.Manager.init(gpa, io, .{
@@ -507,6 +574,7 @@ fn buildAgent(
     ag.secret_paths = try cfg.secretPaths(arena);
     ag.redact_secret_values = try cfg.redactSecretValues(arena, prep.client.api_key, prep.vault);
     ag.context_budget_bytes = cfg.agent.context_budget_bytes;
+    ag.syncModelParams(prep.client.params);
     ag.compactor = cfg.resolveCompressor();
     ag.confine_writes = cfg.tools.confine_writes;
     ag.block_internal_http = cfg.tools.block_internal_http;
@@ -718,6 +786,44 @@ fn runLineRepl(
         const line = std.mem.trim(u8, raw, " \t\r\n");
         if (line.len == 0) continue;
         if (eql(line, "/exit") or eql(line, "/quit")) break;
+        if (eql(line, "/model") or std.mem.startsWith(u8, line, "/model ")) {
+            const arg = if (line.len > "/model".len) std.mem.trim(u8, line["/model".len..], " \t") else "";
+            if (arg.len == 0) {
+                try printModels(out, cfg.*);
+            } else if (cfg.findModelProfile(arg)) |prof| {
+                const prev_backend = cfg.backend;
+                const prev_active = cfg.active_model_profile;
+                cfg.selectModelProfile(prof);
+                const tok = cfg.resolveTokenWithVault(arena, io, env, prep.vault) catch |err| switch (err) {
+                    error.NoApiKey => scoot.secret.Secret{ .value = "", .source = .inline_value },
+                    else => {
+                        cfg.backend = prev_backend;
+                        cfg.active_model_profile = prev_active;
+                        try err_out.print("error: cannot switch to '{s}': {s}\n", .{ prof.effectiveName(), @errorName(err) });
+                        try err_out.flush();
+                        continue;
+                    },
+                };
+                prep.client.base_url = cfg.backend.base_url;
+                prep.client.model = cfg.backend.model;
+                prep.client.api_key = tok.value;
+                prep.client.timeout_ms = cfg.backend.timeout_ms;
+                prep.client.ca_file = cfg.backend.ca_file;
+                prep.client.params = cfg.backend.modelParams();
+                prep.client.extra_body = cfg.backend.extra_body;
+                ag.syncModelParams(prep.client.params);
+                ag.redact_secret_values = cfg.redactSecretValues(arena, prep.client.api_key, prep.vault) catch ag.redact_secret_values;
+                try out.print("Switched to [{s}] {s} ({s})\n", .{ prof.effectiveName(), prep.client.model, prep.client.base_url });
+            } else {
+                const owned = try arena.dupe(u8, arg);
+                cfg.backend.model = owned;
+                cfg.active_model_profile = null;
+                prep.client.model = owned;
+                try out.print("Switched model to: {s} ({s})\n", .{ owned, prep.client.base_url });
+            }
+            try out.flush();
+            continue;
+        }
 
         try prep.sess.append(gpa, .user, line);
         var printer = OneShotPrinter{
@@ -891,6 +997,37 @@ fn runDoctor(out: *Io.Writer, arena: std.mem.Allocator, io: Io, env: *const std.
         try out.print("  vault:    {d} secret(s) stored\n", .{v.count()});
     } else |err| {
         try out.print("  vault:    locked/error ({s})\n", .{@errorName(err)});
+    }
+}
+
+fn printModels(out: *Io.Writer, cfg: scoot.config.Config) !void {
+    if (cfg.active_model_profile) |ap| {
+        try out.print("Active: [{s}] {s} ({s})\n", .{ ap, cfg.backend.model, cfg.backend.base_url });
+    } else {
+        try out.print("Active: {s} ({s})\n", .{ cfg.backend.model, cfg.backend.base_url });
+    }
+    if (cfg.models.len == 0) {
+        try out.writeAll("No [[models]] profiles configured in config.toml.\n");
+        return;
+    }
+    for (cfg.models, 0..) |p, idx| {
+        const pname = p.effectiveName();
+        const pmodel = p.effectiveModel();
+        const purl = p.base_url orelse cfg.base_backend.base_url;
+        const active = if (cfg.active_model_profile) |ap| std.mem.eql(u8, ap, pname) else false;
+        const marker = if (active) "*" else " ";
+        if (p.vaultKeyName()) |vn| {
+            try out.print("{s} {d}. {s} -> {s} ({s}, vault:{s})", .{ marker, idx + 1, pname, pmodel, purl, vn });
+        } else {
+            try out.print("{s} {d}. {s} -> {s} ({s})", .{ marker, idx + 1, pname, pmodel, purl });
+        }
+        const mp = p.modelParams();
+        if (mp.hasAny()) {
+            try out.writeAll(" [");
+            try mp.writeSummary(out);
+            try out.writeByte(']');
+        }
+        try out.writeByte('\n');
     }
 }
 

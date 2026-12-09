@@ -165,6 +165,10 @@ pub const Agent = struct {
     complete_fn: CompleteFn,
     max_turns: u32 = 32,
     context_budget_bytes: usize = default_context_budget_bytes,
+    /// Optional active model context window (tokens) for token-aware compaction.
+    context_window: ?u32 = null,
+    /// Optional active model max output tokens (reserved from context_window).
+    max_output_tokens: ?u32 = null,
     compactor: compressor.Compressor = .{ .extractive = {} },
     tool_timeout_ms: u64 = 30_000,
     audit: ?*audit.Logger = null,
@@ -194,6 +198,24 @@ pub const Agent = struct {
         return .{ .io = io, .complete_ctx = undefined, .complete_fn = guardOnlyComplete };
     }
 
+    pub fn syncModelParams(self: *Agent, params: llm.ModelParams) void {
+        self.context_window = params.context_window;
+        self.max_output_tokens = params.effectiveMaxOutputTokens();
+    }
+
+    pub fn effectiveContextBudgetBytes(self: Agent) usize {
+        if (self.context_window) |cw| {
+            const reserve: u32 = @min(self.max_output_tokens orelse 4096, cw / 4);
+            const avail: usize = if (cw > reserve) cw - reserve else cw / 2;
+            const derived = avail * 3;
+            if (self.context_budget_bytes != 0 and self.context_budget_bytes != default_context_budget_bytes) {
+                return @min(self.context_budget_bytes, derived);
+            }
+            return derived;
+        }
+        return self.context_budget_bytes;
+    }
+
     fn guardOnlyComplete(_: *anyopaque, _: std.mem.Allocator, _: []const llm.Message, _: llm.ChatOptions) anyerror!llm.Completion {
         return error.GuardOnlyAgent;
     }
@@ -207,19 +229,28 @@ pub const Agent = struct {
             defer arena_state.deinit();
             const arena = arena_state.allocator();
 
-            if (self.context_budget_bytes != 0) {
+            const effective_budget = self.effectiveContextBudgetBytes();
+            const token_trigger: ?u64 = if (self.context_window) |cw| blk: {
+                const reserve: u32 = @min(self.max_output_tokens orelse 4096, cw / 4);
+                const avail: u64 = if (cw > reserve) cw - reserve else cw / 2;
+                break :blk (avail * 85) / 100;
+            } else null;
+            if (effective_budget != 0) {
                 var used = historyBytes(sess.items());
-                if (used > self.context_budget_bytes) {
+                const over_tokens = if (token_trigger) |tt| self.last_turn_prompt_tokens > tt else false;
+                if (used > effective_budget or over_tokens) {
+                    const target = if (over_tokens) @min(effective_budget, (used * 65) / 100) else effective_budget;
                     const compacted = self.compactor.compact(backing, sess, .{
                         .keep_recent = 10,
-                        .target_budget_bytes = self.context_budget_bytes,
+                        .target_budget_bytes = @max(target, 4096),
                         .io = self.io,
                     }) catch false;
                     if (compacted) {
                         used = historyBytes(sess.items());
+                        self.last_turn_prompt_tokens = 0;
                         self.emitEvent(.{ .compacted = .{ .turn = turn + 1, .used_bytes = used } });
                     }
-                    if (used > self.context_budget_bytes) return error.ContextBudgetExceeded;
+                    if (used > effective_budget) return error.ContextBudgetExceeded;
                 }
             }
 

@@ -94,6 +94,7 @@ pub fn start(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Runtime {
     state.client = llm.Client.init(io, cfg.backend.base_url, cfg.backend.model, token);
     state.client.ca_file = cfg.backend.ca_file;
     state.client.timeout_ms = cfg.backend.timeout_ms;
+    state.client.params = cfg.backend.modelParams();
     state.client.extra_body = cfg.backend.extra_body;
 
     state.mcp_manager.opts.timeout_ms = cfg.tools.timeout_ms;
@@ -111,6 +112,7 @@ pub fn start(gpa: std.mem.Allocator, io: std.Io, options: Options) !*Runtime {
     state.agent_template.secret_paths = try cfg.secretPaths(arena);
     state.agent_template.redact_secret_values = try cfg.redactSecretValues(arena, token, &state.vault);
     state.agent_template.context_budget_bytes = cfg.agent.context_budget_bytes;
+    state.agent_template.syncModelParams(state.client.params);
     state.agent_template.compactor = cfg.resolveCompressor();
     state.agent_template.confine_writes = cfg.tools.confine_writes;
     state.agent_template.block_internal_http = cfg.tools.block_internal_http;
